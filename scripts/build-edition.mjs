@@ -22,11 +22,14 @@ const EDITION_LABELS = Object.freeze({
 function parseArgs(argv) {
   let edition = '';
   let outDir = join(ROOT, 'dist');
+  let billingUrl = (process.env.OMNIS_BILLING_URL_BUILD || 'https://omnis-billing.fly.dev').trim().replace(/\/+$/, '');
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === '--edition') {
       edition = String(argv[++i] ?? '').trim().toLowerCase();
     } else if (argv[i] === '--out-dir') {
       outDir = resolve(String(argv[++i] ?? ''));
+    } else if (argv[i] === '--billing-url') {
+      billingUrl = String(argv[++i] ?? '').trim().replace(/\/+$/, '');
     } else {
       throw new Error(`Unknown argument: ${argv[i]}`);
     }
@@ -34,11 +37,14 @@ function parseArgs(argv) {
   if (!Object.hasOwn(EDITION_LABELS, edition)) {
     throw new Error(`Refused: invalid edition "${edition}". Expected one of: personal, public, sales.`);
   }
-  return { edition, outDir };
+  if ((edition === 'public' || edition === 'sales') && !billingUrl) {
+    throw new Error('Refused: public and sales builds require a non-empty billing URL.');
+  }
+  return { edition, outDir, billingUrl };
 }
 
 async function main() {
-  const { edition, outDir } = parseArgs(process.argv.slice(2));
+  const { edition, outDir, billingUrl } = parseArgs(process.argv.slice(2));
   const stageRoot = await mkdtemp(join(tmpdir(), `prism-v5-build-${edition}-`));
   const stagePkg = join(stageRoot, 'pkg');
   const unpackDir = join(stageRoot, 'verify');
@@ -60,6 +66,7 @@ async function main() {
       `export const EDITION = ${JSON.stringify(edition)};`,
       `export const EDITION_LABEL = ${JSON.stringify(EDITION_LABELS[edition])};`,
       "export const PRODUCT_VERSION = '5.0.0';",
+      `export const BILLING_URL = ${JSON.stringify(edition === 'personal' ? '' : billingUrl)};`,
       '',
     ].join('\n');
     await writeFile(join(stagePkg, 'src/edition.js'), editionJs, 'utf8');

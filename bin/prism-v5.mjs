@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 import { readFile } from 'node:fs/promises';
-import { EDITION, EDITION_LABEL, PRODUCT_VERSION } from '../src/edition.js';
-import { verifyEntitlement } from '../src/entitlement.js';
+import { BILLING_URL, EDITION, EDITION_LABEL, PRODUCT_VERSION } from '../src/edition.js';
+import { loginAndSaveSession, verifyEntitlement } from '../src/entitlement.js';
 import { canonicalJson, createReceipt, verifyReceipt } from '../src/core/receipt.js';
 import { runIncident } from '../src/packs/incident.js';
 import { runClinicalTriage } from '../src/packs/clinical-bayes.js';
 import { serveMcp } from '../src/mcp/server.js';
 
 const usage = `Usage
+  prism-v5 login <email> <password>
   prism-v5 incident <input.json|-> [--sign-key <private.pem>]
   prism-v5 clinical <input.json|-> [--sign-key <private.pem>]
   prism-v5 verify <receipt.json|-> <pinned-public.pem>
@@ -35,12 +36,10 @@ async function readOptions(args, allowed) {
 }
 
 async function enforceEntitlementOrThrow() {
-  const requireEntitlement = process.env.OMNIS_REQUIRE_ENTITLEMENT === '1';
   const check = await verifyEntitlement({
     edition: EDITION,
-    billingUrl: process.env.OMNIS_BILLING_URL ?? '',
+    billingUrl: process.env.OMNIS_BILLING_URL || BILLING_URL,
     billingToken: process.env.OMNIS_BILLING_TOKEN ?? '',
-    requireEntitlement,
   });
   if (!check.ok) {
     console.log(canonicalJson({ status: 'REFUSED', code: check.code, message: check.message }));
@@ -51,7 +50,20 @@ async function enforceEntitlementOrThrow() {
 }
 
 async function main([command, ...args]) {
-  if (['incident', 'clinical'].includes(command)) {
+  if (command === 'login' && args.length === 2) {
+    const [email, password] = args;
+    const res = await loginAndSaveSession({
+      email,
+      password,
+      billingUrl: process.env.OMNIS_BILLING_URL || BILLING_URL,
+    });
+    console.log(canonicalJson({
+      ok: true,
+      email: res.account?.email ?? email,
+      planStatus: res.account?.planStatus ?? 'inactive',
+      availableCredits: res.availableCredits ?? 0,
+    }));
+  } else if (['incident', 'clinical'].includes(command)) {
     if (!(await enforceEntitlementOrThrow())) return;
     const [path, ...flags] = args;
     if (!path) throw new Error(usage);
@@ -75,7 +87,7 @@ async function main([command, ...args]) {
     const { runBenchmark } = await import('../test/killshot-bench.mjs');
     if (!runBenchmark()) process.exitCode = 1;
   } else if (command === '--edition' && args.length === 0) {
-    console.log(canonicalJson({ edition: EDITION, label: EDITION_LABEL, version: PRODUCT_VERSION }));
+    console.log(canonicalJson({ edition: EDITION, label: EDITION_LABEL, version: PRODUCT_VERSION, billingUrl: BILLING_URL }));
   } else if ((command === '--version' || command === '-v') && args.length === 0) {
     console.log(`${PRODUCT_VERSION} (${EDITION})`);
   } else if (command === '--help' || command === '-h') {

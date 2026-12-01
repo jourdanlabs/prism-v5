@@ -99,13 +99,23 @@ test('built public and sales tarballs stamp build-time edition and ignore runtim
       const scan = await scanDirectory(pkgDir, { requireLicense: true });
       assert.equal(scan.ok, true, `Scan findings for ${edition}: ${scan.findings.join('; ')}`);
 
-      // Runtime PRISM_EDITION=personal MUST NOT alter baked build-time edition
+      // Runtime PRISM_EDITION=personal MUST NOT alter baked build-time edition or baked billingUrl
       const out = execFileSync(process.execPath, [join(pkgDir, 'bin/prism-v5.mjs'), '--edition'], {
         encoding: 'utf8',
-        env: { ...process.env, PRISM_EDITION: 'personal' },
+        env: { HOME: work, PATH: process.env.PATH, PRISM_EDITION: 'personal' },
       });
       const parsed = JSON.parse(out);
       assert.equal(parsed.edition, edition);
+      assert.equal(parsed.billingUrl, 'https://omnis-billing.fly.dev');
+
+      // Always-on S2 proof: with empty env (no token, no OMNIS_BILLING_URL) Public/Sales MUST refuse mcp
+      const unauth = spawnSync(process.execPath, [join(pkgDir, 'bin/prism-v5.mjs'), 'mcp'], {
+        encoding: 'utf8',
+        env: { HOME: work, PATH: process.env.PATH },
+        input: '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}\n',
+      });
+      assert.notEqual(unauth.status, 0, `${edition} must refuse mcp without login`);
+      assert.match(unauth.stdout, /ENTITLEMENT_TOKEN_REQUIRED/);
     }
   } finally {
     await rm(work, { recursive: true, force: true });

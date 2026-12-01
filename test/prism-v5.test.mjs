@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
+import { createServer } from 'node:http';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -15,9 +16,42 @@ import { clinicalFixture, incidentFixture, incidentProbeFixture, lrFixture, prob
 
 const wire = (value) => toWire(value);
 const bounds = (result, id) => wire(result.posterior[id]);
-const run = (args, input) => spawnSync(process.execPath, ['bin/prism-v5.mjs', ...args], {
-  cwd: fileURLToPath(new URL('..', import.meta.url)), input, encoding: 'utf8', timeout: 5000,
-});
+async function withMockEntitlement(fn) {
+  const server = createServer((req, res) => {
+    if (req.url === '/api/entitlement' && req.headers.authorization === 'Bearer test-active-tok') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, entitled: true, planStatus: 'active', availableCredits: 15000, offlineGraceHours: 0 }));
+      return;
+    }
+    res.writeHead(401, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: false, error: 'Unauthorized' }));
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  const billingUrl = `http://127.0.0.1:${port}`;
+  try {
+    await fn({ billingUrl, billingToken: 'test-active-tok' });
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+}
+function run(args, input, extraEnv = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['bin/prism-v5.mjs', ...args], {
+      cwd: fileURLToPath(new URL('..', import.meta.url)),
+      env: { ...process.env, ...extraEnv },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (c) => { stdout += c; });
+    child.stderr.on('data', (c) => { stderr += c; });
+    child.on('error', reject);
+    child.on('close', (status) => resolve({ status, stdout, stderr }));
+    if (input != null) child.stdin.write(input);
+    child.stdin.end();
+  });
+}
 
 test('rational arithmetic reduces signed fractions and preserves integers beyond Number precision', () => {
   const input = parseExact('9007199254740993123456789.125');
@@ -455,57 +489,72 @@ test('CLI issues a signed receipt from stdin and verifies it with an offline key
   const root = fileURLToPath(new URL('.', import.meta.url));
   const path = await mkdtemp(join(root, '.prism-v5-test-'));
   try {
-    const { privateKey, publicKey } = generateKeyPairSync('ed25519');
-    const secret = join(path, 'sign.pem');
-    const pin = join(path, 'pin.pem');
-    await writeFile(secret, privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
-    await writeFile(pin, publicKey.export({ type: 'spki', format: 'pem' }));
-    const signed = run(['clinical', '-', '--sign-key', secret], JSON.stringify(clinicalFixture()));
-    assert.equal(signed.status, 0, signed.stderr);
-    assert.equal(JSON.parse(signed.stdout).result.optimalAction, 'TEST');
-    const verified = run(['verify', '-', pin], signed.stdout);
-    assert.equal(verified.status, 0, verified.stderr);
-    assert.equal(JSON.parse(verified.stdout).verified, true);
-    const tampered = run(['verify', '-', pin], signed.stdout.replaceAll('synthetic-lab', 'Synthetic-lab'));
-    assert.equal(tampered.status, 1);
-    assert.equal(JSON.parse(tampered.stdout).code, 'RECEIPT_DIGEST_MISMATCH');
+    await withMockEntitlement(async ({ billingUrl, billingToken }) => {
+      const env = { HOME: path, OMNIS_BILLING_URL: billingUrl, OMNIS_BILLING_TOKEN: billingToken };
+      const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+      const secret = join(path, 'sign.pem');
+      const pin = join(path, 'pin.pem');
+      await writeFile(secret, privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
+      await writeFile(pin, publicKey.export({ type: 'spki', format: 'pem' }));
+      const signed = await run(['clinical', '-', '--sign-key', secret], JSON.stringify(clinicalFixture()), env);
+      assert.equal(signed.status, 0, signed.stderr);
+      assert.equal(JSON.parse(signed.stdout).result.optimalAction, 'TEST');
+      const verified = await run(['verify', '-', pin], signed.stdout, env);
+      assert.equal(verified.status, 0, verified.stderr);
+      assert.equal(JSON.parse(verified.stdout).verified, true);
+      const tampered = await run(['verify', '-', pin], signed.stdout.replaceAll('synthetic-lab', 'Synthetic-lab'), env);
+      assert.equal(tampered.status, 1);
+      assert.equal(JSON.parse(tampered.stdout).code, 'RECEIPT_DIGEST_MISMATCH');
+    });
   } finally {
     await rm(path, { recursive: true });
   }
 });
 
-test('real NDJSON stdio MCP exposes all five tools and returns exact framed outputs', () => {
-  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
-  const receipt = createReceipt({ operation: 'test', input: {}, result: { margin: '7/13' } }, privateKey);
-  const pin = publicKey.export({ type: 'spki', format: 'pem' });
-  const request = (id, method, params = {}) => ({ jsonrpc: '2.0', id, method, params });
-  const call = (id, name, args) => request(id, 'tools/call', { name: 'prism5_' + name, arguments: args });
-  const lines = [
-    request(0, 'tools/list'), request(1, 'initialize', { protocolVersion: '2024-11-05', capabilities: {},
-      clientInfo: { name: 'test', version: '1' } }),
-    { jsonrpc: '2.0', method: 'notifications/initialized' }, request(2, 'tools/list'),
-    call(3, 'solve_credal', { states: ['alpha', 'beta'], priors: { alpha: '3/7', beta: '4/7' } }),
-    call(4, 'decide_and_plan_voi', twoStateDecision('1/2')), call(5, 'run_incident', incidentFixture()),
-    call(6, 'run_clinical_triage', clinicalFixture()), call(7, 'verify_receipt', { receipt, pinnedPublicKey: pin }),
-    call(8, 'verify_receipt', { receipt }), request(9, 'missing'),
-  ];
-  const process = run(['mcp'], lines.map((line) => JSON.stringify(line)).join('\n') + '\n{malformed\n');
-  assert.equal(process.status, 0, process.stderr);
-  assert.equal(process.stderr, '');
-  const responses = process.stdout.trimEnd().split('\n').map((line) => JSON.parse(line));
-  assert.deepEqual(responses.map(({ id }) => id), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, null]);
-  const [before, initialize, tools, ...calls] = responses;
-  assert.equal(before.error.code, -32002);
-  assert.equal(initialize.result.protocolVersion, '2024-11-05');
-  assert.deepEqual(initialize.result.serverInfo, { name: 'prism-v5-mcp', version: '5.0.0' });
-  assert.equal(tools.result.tools.length, 5);
-  const payloads = calls.slice(0, 6).map(({ result }) => JSON.parse(result.content[0].text));
-  assert.deepEqual(payloads[0].posterior.alpha, ['3/7', '3/7']);
-  assert.equal(payloads[1].status, 'DECISION_INDETERMINATE');
-  assert.equal(payloads[2].optimalAction, 'rollback');
-  assert.equal(payloads[3].optimalAction, 'TEST');
-  assert.equal(payloads[4].verified, true);
-  assert.equal(payloads[5].code, 'PINNED_PUBLIC_KEY_REQUIRED');
-  assert.equal(calls[6].error.code, -32601);
-  assert.equal(calls[7].error.code, -32700);
+test('real NDJSON stdio MCP exposes all five tools and returns exact framed outputs', async () => {
+  const root = fileURLToPath(new URL('.', import.meta.url));
+  const tmpHome = await mkdtemp(join(root, '.prism-v5-mcp-'));
+  try {
+    await withMockEntitlement(async ({ billingUrl, billingToken }) => {
+      const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+      const receipt = createReceipt({ operation: 'test', input: {}, result: { margin: '7/13' } }, privateKey);
+      const pin = publicKey.export({ type: 'spki', format: 'pem' });
+      const request = (id, method, params = {}) => ({ jsonrpc: '2.0', id, method, params });
+      const call = (id, name, args) => request(id, 'tools/call', { name: 'prism5_' + name, arguments: args });
+      const lines = [
+        request(0, 'tools/list'), request(1, 'initialize', { protocolVersion: '2024-11-05', capabilities: {},
+          clientInfo: { name: 'test', version: '1' } }),
+        { jsonrpc: '2.0', method: 'notifications/initialized' }, request(2, 'tools/list'),
+        call(3, 'solve_credal', { states: ['alpha', 'beta'], priors: { alpha: '3/7', beta: '4/7' } }),
+        call(4, 'decide_and_plan_voi', twoStateDecision('1/2')), call(5, 'run_incident', incidentFixture()),
+        call(6, 'run_clinical_triage', clinicalFixture()), call(7, 'verify_receipt', { receipt, pinnedPublicKey: pin }),
+        call(8, 'verify_receipt', { receipt }), request(9, 'missing'),
+      ];
+      const proc = await run(
+        ['mcp'],
+        lines.map((line) => JSON.stringify(line)).join('\n') + '\n{malformed\n',
+        { HOME: tmpHome, OMNIS_BILLING_URL: billingUrl, OMNIS_BILLING_TOKEN: billingToken },
+      );
+      assert.equal(proc.status, 0, proc.stderr);
+      assert.equal(proc.stderr, '');
+      const responses = proc.stdout.trimEnd().split('\n').map((line) => JSON.parse(line));
+      assert.deepEqual(responses.map(({ id }) => id), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, null]);
+      const [before, initialize, tools, ...calls] = responses;
+      assert.equal(before.error.code, -32002);
+      assert.equal(initialize.result.protocolVersion, '2024-11-05');
+      assert.deepEqual(initialize.result.serverInfo, { name: 'prism-v5-mcp', version: '5.0.0' });
+      assert.equal(tools.result.tools.length, 5);
+      const payloads = calls.slice(0, 6).map(({ result }) => JSON.parse(result.content[0].text));
+      assert.deepEqual(payloads[0].posterior.alpha, ['3/7', '3/7']);
+      assert.equal(payloads[1].status, 'DECISION_INDETERMINATE');
+      assert.equal(payloads[2].optimalAction, 'rollback');
+      assert.equal(payloads[3].optimalAction, 'TEST');
+      assert.equal(payloads[4].verified, true);
+      assert.equal(payloads[5].code, 'PINNED_PUBLIC_KEY_REQUIRED');
+      assert.equal(calls[6].error.code, -32601);
+      assert.equal(calls[7].error.code, -32700);
+    });
+  } finally {
+    await rm(tmpHome, { recursive: true, force: true });
+  }
 });

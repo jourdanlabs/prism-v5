@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { BILLING_URL as BAKED_BILLING_URL, EDITION as BAKED_EDITION } from './edition.js';
 
 function sha256Hex(value) {
   return createHash('sha256').update(String(value)).digest('hex');
@@ -10,46 +12,117 @@ function normalizeUrl(raw) {
   return String(raw ?? '').trim().replace(/\/+$/, '');
 }
 
+export function defaultSessionPath() {
+  const home = process.env.HOME || homedir();
+  return join(home, '.omnis', 'session.json');
+}
+
+export function defaultCachePath() {
+  const home = process.env.HOME || homedir();
+  return join(home, '.omnis', 'entitlement-cache.json');
+}
+
+export async function loadStoredSessionToken(sessionPath = defaultSessionPath()) {
+  try {
+    const data = JSON.parse(await readFile(sessionPath, 'utf8'));
+    const tok = String(data?.sessionToken ?? '').trim();
+    return tok || '';
+  } catch {
+    return '';
+  }
+}
+
+export async function loginAndSaveSession({
+  email,
+  password,
+  billingUrl = process.env.OMNIS_BILLING_URL || BAKED_BILLING_URL,
+  sessionPath = defaultSessionPath(),
+  fetchImpl = globalThis.fetch,
+  timeoutMs = 10_000,
+} = {}) {
+  const baseUrl = normalizeUrl(billingUrl);
+  if (!baseUrl) {
+    throw new Error('ENTITLEMENT_URL_REQUIRED: Billing URL is missing.');
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetchImpl(`${baseUrl}/api/accounts/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ email, password }),
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    const body = await resp.json().catch(() => ({}));
+    if (!resp.ok || !body?.sessionToken) {
+      throw new Error(body?.error ?? `Login failed (HTTP ${resp.status}).`);
+    }
+    await mkdir(dirname(sessionPath), { recursive: true });
+    await writeFile(
+      sessionPath,
+      JSON.stringify({
+        billingUrl: baseUrl,
+        email: body.account?.email ?? email,
+        sessionToken: body.sessionToken,
+        expiresAt: body.expiresAt ?? null,
+      }, null, 2),
+      { encoding: 'utf8', mode: 0o600 },
+    );
+    await chmod(sessionPath, 0o600).catch(() => {});
+    return body;
+  } catch (err) {
+    clearTimeout(timer);
+    throw err;
+  }
+}
+
 /**
  * Verifies active OMNIS paid entitlement against `omnis-billing` (`GET /api/entitlement`).
  *
- * Fail-closed rules:
- * - In `personal` edition (when `requireEntitlement` is false), entitlement check is skipped.
- * - In `public`/`sales` editions, whenever `billingUrl` is configured (or `requireEntitlement` is true):
- *   - Missing bearer token -> REFUSED (`ENTITLEMENT_TOKEN_REQUIRED`)
- *   - Non-200 / `entitled !== true` / `planStatus !== 'active'` -> REFUSED (`ENTITLEMENT_REFUSED`) & cache cleared
- *   - Network failure -> allowed ONLY within server-granted `offlineGraceHours` for the same token+URL; otherwise REFUSED (`ENTITLEMENT_UNREACHABLE`)
+ * Always-on rules (R3 S2):
+ * - In `personal` edition, entitlement check is exempt.
+ * - In `public` and `sales` editions, the plan check is ALWAYS ON. No env var disables it.
+ * - Uses baked-in `BILLING_URL` (`https://omnis-billing.fly.dev` by default), with optional
+ *   `billingUrl` override for staging/testing — never skips when unset.
+ * - Missing bearer token -> REFUSED (`ENTITLEMENT_TOKEN_REQUIRED`)
+ * - Non-200 / `entitled !== true` / `planStatus !== 'active'` -> REFUSED & cache cleared
+ * - Network failure -> allowed ONLY within server-granted `offlineGraceHours` for the same token+URL;
+ *   otherwise REFUSED (`ENTITLEMENT_UNREACHABLE`).
  */
 export async function verifyEntitlement({
-  edition = 'public',
-  billingUrl = process.env.OMNIS_BILLING_URL ?? '',
+  edition = BAKED_EDITION,
+  billingUrl = process.env.OMNIS_BILLING_URL || BAKED_BILLING_URL,
   billingToken = process.env.OMNIS_BILLING_TOKEN ?? '',
-  requireEntitlement = false,
+  sessionPath = defaultSessionPath(),
   fetchImpl = globalThis.fetch,
-  cachePath = process.env.OMNIS_ENTITLEMENT_CACHE_PATH ?? '',
+  cachePath = process.env.OMNIS_ENTITLEMENT_CACHE_PATH || defaultCachePath(),
   timeoutMs = 5000,
   nowMs = Date.now(),
 } = {}) {
   const normalizedEdition = String(edition).trim().toLowerCase();
-  const baseUrl = normalizeUrl(billingUrl);
-  const enforce = requireEntitlement || (normalizedEdition !== 'personal' && baseUrl.length > 0);
-
-  if (!enforce) {
-    return { ok: true, mode: normalizedEdition === 'personal' ? 'personal-bypass' : 'offline-unconfigured' };
+  if (normalizedEdition === 'personal') {
+    return { ok: true, mode: 'personal-exempt' };
   }
+
+  const baseUrl = normalizeUrl(billingUrl);
   if (!baseUrl) {
     return {
       ok: false,
       code: 'ENTITLEMENT_URL_REQUIRED',
-      message: 'OMNIS_BILLING_URL is required to verify active subscription entitlement.',
+      message: 'Billing URL is required to verify active subscription entitlement.',
     };
   }
-  const token = String(billingToken ?? '').trim();
+
+  let token = String(billingToken ?? '').trim();
+  if (!token) {
+    token = await loadStoredSessionToken(sessionPath);
+  }
   if (!token) {
     return {
       ok: false,
       code: 'ENTITLEMENT_TOKEN_REQUIRED',
-      message: 'Sign in with your OMNIS account (OMNIS_BILLING_TOKEN) to verify active subscription entitlement.',
+      message: 'Sign in with your OMNIS account (`prism-v5 login <email> <password>`) to verify active subscription entitlement.',
     };
   }
 
