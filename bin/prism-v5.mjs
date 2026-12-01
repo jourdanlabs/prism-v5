@@ -19,7 +19,6 @@ const usage = `Usage
 
 async function readPassword({ prompt = false } = {}) {
   if (prompt && process.stdin.isTTY) {
-    process.stderr.write('Password: ');
     return await new Promise((resolve, reject) => {
       const stdin = process.stdin;
       const wasRaw = Boolean(stdin.isRaw);
@@ -64,6 +63,7 @@ async function readPassword({ prompt = false } = {}) {
       stdin.resume();
       stdin.on('data', onData);
       stdin.on('error', onError);
+      process.stderr.write('Password: ');
     });
   }
   let buffer = '';

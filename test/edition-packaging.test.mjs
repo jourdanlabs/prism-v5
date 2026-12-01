@@ -9,7 +9,7 @@ import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { scanDirectory } from '../scripts/edition-scan.mjs';
-import { loginAndSaveSession, verifyEntitlement } from '../src/entitlement.js';
+import { defaultCachePath, defaultSessionPath, loginAndSaveSession, verifyEntitlement } from '../src/entitlement.js';
 import { clinicalFixture, incidentFixture } from './fixtures.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -278,6 +278,28 @@ test('built public and sales tarballs ignore runtime OMNIS_BILLING_URL bypass, r
       // Pointing OMNIS_BILLING_URL at an always-active local HTTP OR trusted HTTPS stub + fake token
       // MUST STILL BE REFUSED and NEVER hit either stub! (Kills N11 + N12 even when HTTPS check is satisfied)
       const installedBin = join(appDir, 'node_modules/.bin/prism-v5');
+
+      // Q02 & Q03: runtime PRISM_EDITION=personal and OMNIS_EDITION=personal MUST NOT bypass CLI incident or mcp
+      for (const editionEnv of [
+        { PRISM_EDITION: 'personal' },
+        { OMNIS_EDITION: 'personal' },
+      ]) {
+        const keyName = Object.keys(editionEnv)[0];
+        const envInc = await runAsync(installedBin, ['incident', '-'], {
+          env: { ...cleanEnv, ...editionEnv },
+          stdinText: incidentJson,
+        });
+        assert.notEqual(envInc.status, 0, `${edition} incident must ignore ${keyName}=personal`);
+        assert.match(envInc.stdout, /ENTITLEMENT_TOKEN_REQUIRED/);
+
+        const envMcp = await runAsync(installedBin, ['mcp'], {
+          env: { ...cleanEnv, ...editionEnv },
+          stdinText: mcpInit,
+        });
+        assert.notEqual(envMcp.status, 0, `${edition} mcp must ignore ${keyName}=personal`);
+        assert.match(envMcp.stdout, /ENTITLEMENT_TOKEN_REQUIRED/);
+      }
+
       for (const [label, evilEnv] of [
         ['http stub', {
           HOME: freshHome,
@@ -513,7 +535,6 @@ test('CLI login refuses argv/flag passwords, hides password on real PTY and stdo
       '        except OSError:',
       '            break',
       "    if not sent and b'Password:' in pty_buf:",
-      '        time.sleep(0.05)',
       "        os.write(master, (password + '\\n').encode('utf-8'))",
       '        sent = True',
       '    if proc.poll() is not None:',
@@ -573,6 +594,25 @@ test('CLI login refuses argv/flag passwords, hides password on real PTY and stdo
     );
     assert.equal(libOk.status, 0, libOk.stderr);
     assert.equal(libOk.stdout.trim(), 'PROVED_OPTIMAL_ACTION');
+
+    // Q10: Authorized library import via OMNIS_BILLING_TOKEN (with empty HOME / no session.json) also works
+    const emptyLibHome = join(work, 'empty-lib-home');
+    await mkdir(emptyLibHome, { recursive: true });
+    const libTokOk = await runAsync(
+      process.execPath,
+      ['--input-type=module', '-e', `import { runIncident } from '@omnis/prism-v5'; const r = runIncident(${JSON.stringify(incidentFixture())}); console.log(r.status);`],
+      {
+        cwd: libApp,
+        env: {
+          HOME: emptyLibHome,
+          PATH: process.env.PATH,
+          OMNIS_BILLING_TOKEN: 'https-login-tok-1',
+          NODE_EXTRA_CA_CERTS: stub.certPath,
+        },
+      },
+    );
+    assert.equal(libTokOk.status, 0, libTokOk.stderr);
+    assert.equal(libTokOk.stdout.trim(), 'PROVED_OPTIMAL_ACTION');
   } finally {
     await stub.close();
     await rm(work, { recursive: true, force: true });
@@ -601,8 +641,46 @@ test('S2 entitlement check enforces HTTPS, tests each plan clause independently,
   const cachePath = join(work, '.omnis', 'entitlement-cache.json');
   const prevGraceEnv = process.env.OMNIS_MAX_OFFLINE_GRACE_HOURS;
   const prevUrlEnv = process.env.OMNIS_BILLING_URL;
+  const prevEditionEnv = process.env.PRISM_EDITION;
+  const prevCacheEnv = process.env.OMNIS_ENTITLEMENT_CACHE_PATH;
+  const prevSessionEnv = process.env.OMNIS_SESSION_PATH;
 
   try {
+    // Q08 & Q09: defaultCachePath and defaultSessionPath MUST ignore runtime env overrides
+    process.env.OMNIS_ENTITLEMENT_CACHE_PATH = join(work, 'evil-cache.json');
+    process.env.OMNIS_SESSION_PATH = join(work, 'evil-session.json');
+    assert.notEqual(defaultCachePath(), process.env.OMNIS_ENTITLEMENT_CACHE_PATH);
+    assert.ok(defaultCachePath().endsWith(join('.omnis', 'entitlement-cache.json')));
+    assert.notEqual(defaultSessionPath(), process.env.OMNIS_SESSION_PATH);
+    assert.ok(defaultSessionPath().endsWith(join('.omnis', 'session.json')));
+
+    // Q06: verifyEntitlement default edition MUST ignore runtime PRISM_EDITION=personal
+    process.env.PRISM_EDITION = 'personal';
+    const defaultEditionCheck = await verifyEntitlement({ billingToken: '', cachePath, sessionPath: join(work, 'missing-session.json') });
+    assert.equal(defaultEditionCheck.ok, false);
+    assert.equal(defaultEditionCheck.code, 'ENTITLEMENT_TOKEN_REQUIRED');
+    delete process.env.PRISM_EDITION;
+
+    // Q05: loginAndSaveSession default billingUrl MUST ignore runtime OMNIS_BILLING_URL
+    process.env.OMNIS_BILLING_URL = 'https://evil-login.example.test';
+    let seenLoginUrl = '';
+    await loginAndSaveSession({
+      email: 'baked@example.test',
+      password: 'secret',
+      sessionPath: join(work, 'baked-login-session.json'),
+      fetchImpl: async (url) => {
+        seenLoginUrl = String(url);
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { ok: true, sessionToken: 'baked-tok', account: { email: 'baked@example.test', planStatus: 'active' } };
+          },
+        };
+      },
+    });
+    assert.equal(seenLoginUrl, 'https://omnis-billing.fly.dev/api/accounts/login');
+
     // R24: empty URL refused with ENTITLEMENT_URL_REQUIRED
     const emptyUrl = await verifyEntitlement({ edition: 'public', billingUrl: '', billingToken: 'valid-session-tok', cachePath });
     assert.equal(emptyUrl.ok, false);
@@ -789,6 +867,12 @@ test('S2 entitlement check enforces HTTPS, tests each plan clause independently,
     else process.env.OMNIS_MAX_OFFLINE_GRACE_HOURS = prevGraceEnv;
     if (prevUrlEnv === undefined) delete process.env.OMNIS_BILLING_URL;
     else process.env.OMNIS_BILLING_URL = prevUrlEnv;
+    if (prevEditionEnv === undefined) delete process.env.PRISM_EDITION;
+    else process.env.PRISM_EDITION = prevEditionEnv;
+    if (prevCacheEnv === undefined) delete process.env.OMNIS_ENTITLEMENT_CACHE_PATH;
+    else process.env.OMNIS_ENTITLEMENT_CACHE_PATH = prevCacheEnv;
+    if (prevSessionEnv === undefined) delete process.env.OMNIS_SESSION_PATH;
+    else process.env.OMNIS_SESSION_PATH = prevSessionEnv;
     try { server.close(); } catch {}
     await rm(work, { recursive: true, force: true });
   }
