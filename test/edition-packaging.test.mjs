@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -107,6 +108,7 @@ test('built public and sales tarballs stamp build-time edition and ignore runtim
       const parsed = JSON.parse(out);
       assert.equal(parsed.edition, edition);
       assert.equal(parsed.billingUrl, 'https://omnis-billing.fly.dev');
+      assert.equal(parsed.maxOfflineGraceHours, 0);
 
       // Always-on S2 proof: with empty env (no token, no OMNIS_BILLING_URL) Public/Sales MUST refuse mcp
       const unauth = spawnSync(process.execPath, [join(pkgDir, 'bin/prism-v5.mjs'), 'mcp'], {
@@ -116,13 +118,145 @@ test('built public and sales tarballs stamp build-time edition and ignore runtim
       });
       assert.notEqual(unauth.status, 0, `${edition} must refuse mcp without login`);
       assert.match(unauth.stdout, /ENTITLEMENT_TOKEN_REQUIRED/);
+
+      // Self-forged offline-grace cache MUST NOT bypass default build-time cap (0h)
+      const forgedHome = join(work, `forged-${edition}`);
+      await mkdir(join(forgedHome, '.omnis'), { recursive: true });
+      const forgedToken = 'forged-user-token';
+      const forgedUrl = 'http://127.0.0.1:1';
+      await writeFile(
+        join(forgedHome, '.omnis', 'session.json'),
+        JSON.stringify({ billingUrl: forgedUrl, email: 'forged@example.test', sessionToken: forgedToken }),
+        'utf8',
+      );
+      await writeFile(
+        join(forgedHome, '.omnis', 'entitlement-cache.json'),
+        JSON.stringify({
+          billingUrl: forgedUrl,
+          tokenHash: createHash('sha256').update(forgedToken).digest('hex'),
+          verifiedAtMs: Date.now(),
+          offlineGraceHours: 999999,
+        }),
+        'utf8',
+      );
+      const forged = spawnSync(process.execPath, [join(pkgDir, 'bin/prism-v5.mjs'), 'mcp'], {
+        encoding: 'utf8',
+        env: { HOME: forgedHome, PATH: process.env.PATH, OMNIS_BILLING_URL: forgedUrl },
+        input: '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}\n',
+      });
+      assert.notEqual(forged.status, 0, `${edition} must refuse forged offline-grace cache when cap is 0`);
+      assert.match(forged.stdout, /ENTITLEMENT_UNREACHABLE/);
     }
   } finally {
     await rm(work, { recursive: true, force: true });
   }
 });
 
-test('S2 entitlement check queries /api/entitlement, fails closed on inactive/401/missing token, and respects offlineGraceHours', async () => {
+test('build-edition reads BILLING_URL.txt for public/sales and stamps empty billingUrl for personal', async () => {
+  const work = await mkdtemp(join(tmpdir(), 'prism-billing-file-'));
+  try {
+    const urlFile = join(work, 'BILLING_URL.txt');
+    await writeFile(urlFile, 'https://omnis-billing.fly.dev/\n', 'utf8');
+
+    for (const [edition, expectedUrl] of [
+      ['public', 'https://omnis-billing.fly.dev'],
+      ['sales', 'https://omnis-billing.fly.dev'],
+      ['personal', ''],
+    ]) {
+      execFileSync(process.execPath, [
+        join(ROOT, 'scripts/build-edition.mjs'),
+        '--edition',
+        edition,
+        '--billing-url-file',
+        urlFile,
+        '--out-dir',
+        work,
+      ], { encoding: 'utf8', env: { HOME: work, PATH: process.env.PATH } });
+
+      const tgz = join(work, `omnis-prism-v5-5.0.0-${edition}.tgz`);
+      const unpack = join(work, `unpack-${edition}`);
+      await mkdir(unpack, { recursive: true });
+      execFileSync('tar', ['-xzf', tgz, '-C', unpack]);
+      const pkgDir = join(unpack, 'package');
+      const out = execFileSync(process.execPath, [join(pkgDir, 'bin/prism-v5.mjs'), '--edition'], {
+        encoding: 'utf8',
+        env: { HOME: work, PATH: process.env.PATH },
+      });
+      const parsed = JSON.parse(out);
+      assert.equal(parsed.edition, edition);
+      assert.equal(parsed.billingUrl, expectedUrl);
+      assert.equal(parsed.maxOfflineGraceHours, 0);
+    }
+  } finally {
+    await rm(work, { recursive: true, force: true });
+  }
+});
+
+test('CLI login refuses password on argv and accepts password via stdin', async () => {
+  let loginCalls = 0;
+  let lastPayload = null;
+  const server = createServer((req, res) => {
+    if (req.url === '/api/accounts/login' && req.method === 'POST') {
+      loginCalls += 1;
+      let raw = '';
+      req.on('data', (c) => { raw += c; });
+      req.on('end', () => {
+        lastPayload = JSON.parse(raw);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: true,
+          account: { email: lastPayload.email, planStatus: 'active' },
+          availableCredits: 15000,
+          sessionToken: 'stdin-tok-1',
+        }));
+      });
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const billingUrl = `http://127.0.0.1:${server.address().port}`;
+  const work = await mkdtemp(join(tmpdir(), 'prism-login-cli-'));
+
+  const runCli = (args, stdinText = null) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [join(ROOT, 'bin/prism-v5.mjs'), ...args], {
+      env: { HOME: work, PATH: process.env.PATH, OMNIS_BILLING_URL: billingUrl },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (c) => { stdout += c; });
+    child.stderr.on('data', (c) => { stderr += c; });
+    child.on('error', reject);
+    child.on('close', (status) => resolve({ status, stdout, stderr }));
+    if (stdinText !== null) child.stdin.write(stdinText);
+    child.stdin.end();
+  });
+
+  try {
+    // Passing password as CLI argument MUST be refused before touching billing
+    const argvLeak = await runCli(['login', 'user@example.test', 'leaked-password']);
+    assert.notEqual(argvLeak.status, 0);
+    assert.match(argvLeak.stderr, /password must not be passed as a CLI argument/i);
+    assert.equal(loginCalls, 0);
+
+    // Passing password via stdin MUST succeed and save 0600 session file
+    const okStdin = await runCli(['login', 'user@example.test', '--password-stdin'], 'hidden-stdin-pass\n');
+    assert.equal(okStdin.status, 0, okStdin.stderr);
+    assert.equal(loginCalls, 1);
+    assert.deepEqual(lastPayload, { email: 'user@example.test', password: 'hidden-stdin-pass' });
+    const sessionPath = join(work, '.omnis', 'session.json');
+    const saved = JSON.parse(await readFile(sessionPath, 'utf8'));
+    assert.equal(saved.sessionToken, 'stdin-tok-1');
+    const mode = (await stat(sessionPath)).mode & 0o777;
+    assert.equal(mode, 0o600);
+  } finally {
+    server.close();
+    await rm(work, { recursive: true, force: true });
+  }
+});
+
+test('S2 entitlement check queries /api/entitlement, fails closed on inactive/401/missing token, binds grace to token, and clamps forged cache', async () => {
   let mode = 'active';
   const server = createServer((req, res) => {
     if (req.url !== '/api/entitlement') {
@@ -159,10 +293,11 @@ test('S2 entitlement check queries /api/entitlement, fails closed on inactive/40
     assert.equal(badTok.ok, false);
     assert.equal(badTok.code, 'ENTITLEMENT_REFUSED');
 
-    // Active plan -> allowed and cached
-    const okRes = await verifyEntitlement({ edition: 'public', billingUrl, billingToken: 'valid-session-tok', cachePath, nowMs: 1_000_000 });
-    assert.equal(okRes.ok, true);
-    assert.equal(okRes.planStatus, 'active');
+    // Active plan -> allowed; default build cap (0h) clamps server offlineGraceHours to 0
+    const okDefaultCap = await verifyEntitlement({ edition: 'public', billingUrl, billingToken: 'valid-session-tok', cachePath, nowMs: 1_000_000 });
+    assert.equal(okDefaultCap.ok, true);
+    assert.equal(okDefaultCap.planStatus, 'active');
+    assert.equal(okDefaultCap.offlineGraceHours, 0);
 
     // Inactive plan -> refused fail-closed and cache cleared
     mode = 'inactive';
@@ -170,18 +305,87 @@ test('S2 entitlement check queries /api/entitlement, fails closed on inactive/40
     assert.equal(inactiveRes.ok, false);
     assert.equal(inactiveRes.code, 'ENTITLEMENT_INACTIVE');
 
-    // Re-seed cache with active plan, then shut server down -> grace within 24h allowed, past 24h refused
+    // Re-seed cache with build cap 24h, then shut server down
     mode = 'active';
-    assert.equal((await verifyEntitlement({ edition: 'public', billingUrl, billingToken: 'valid-session-tok', cachePath, nowMs: 2_000_000 })).ok, true);
+    const seeded = await verifyEntitlement({
+      edition: 'public',
+      billingUrl,
+      billingToken: 'valid-session-tok',
+      cachePath,
+      maxOfflineGraceHours: 24,
+      nowMs: 2_000_000,
+    });
+    assert.equal(seeded.ok, true);
+    assert.equal(seeded.offlineGraceHours, 24);
     await new Promise((r) => server.close(r));
 
-    const withinGrace = await verifyEntitlement({ edition: 'public', billingUrl, billingToken: 'valid-session-tok', cachePath, nowMs: 2_000_000 + 3_600_000 });
+    // Within 24h for the SAME token -> allowed
+    const withinGrace = await verifyEntitlement({
+      edition: 'public',
+      billingUrl,
+      billingToken: 'valid-session-tok',
+      cachePath,
+      maxOfflineGraceHours: 24,
+      nowMs: 2_000_000 + 3_600_000,
+    });
     assert.equal(withinGrace.ok, true);
     assert.equal(withinGrace.mode, 'offline-grace');
 
-    const expiredGrace = await verifyEntitlement({ edition: 'public', billingUrl, billingToken: 'valid-session-tok', cachePath, nowMs: 2_000_000 + 25 * 3_600_000 });
+    // E04: another token MUST NOT reuse valid-session-tok's offline-grace cache
+    const wrongTokenGrace = await verifyEntitlement({
+      edition: 'public',
+      billingUrl,
+      billingToken: 'different-session-tok',
+      cachePath,
+      maxOfflineGraceHours: 24,
+      nowMs: 2_000_000 + 3_600_000,
+    });
+    assert.equal(wrongTokenGrace.ok, false);
+    assert.equal(wrongTokenGrace.code, 'ENTITLEMENT_UNREACHABLE');
+
+    // E05: past 24h for the same token -> refused
+    const expiredGrace = await verifyEntitlement({
+      edition: 'public',
+      billingUrl,
+      billingToken: 'valid-session-tok',
+      cachePath,
+      maxOfflineGraceHours: 24,
+      nowMs: 2_000_000 + 25 * 3_600_000,
+    });
     assert.equal(expiredGrace.ok, false);
     assert.equal(expiredGrace.code, 'ENTITLEMENT_UNREACHABLE');
+
+    // Self-forged cache with huge offlineGraceHours MUST be clamped to build-time cap (both 0h default and 24h cap)
+    await writeFile(
+      cachePath,
+      JSON.stringify({
+        billingUrl,
+        tokenHash: createHash('sha256').update('valid-session-tok').digest('hex'),
+        verifiedAtMs: 2_000_000,
+        offlineGraceHours: 999999,
+      }),
+      'utf8',
+    );
+    const forgedDefaultCap = await verifyEntitlement({
+      edition: 'public',
+      billingUrl,
+      billingToken: 'valid-session-tok',
+      cachePath,
+      nowMs: 2_000_000 + 1000,
+    });
+    assert.equal(forgedDefaultCap.ok, false);
+    assert.equal(forgedDefaultCap.code, 'ENTITLEMENT_UNREACHABLE');
+
+    const forgedOverCap = await verifyEntitlement({
+      edition: 'public',
+      billingUrl,
+      billingToken: 'valid-session-tok',
+      cachePath,
+      maxOfflineGraceHours: 24,
+      nowMs: 2_000_000 + 25 * 3_600_000,
+    });
+    assert.equal(forgedOverCap.ok, false);
+    assert.equal(forgedOverCap.code, 'ENTITLEMENT_UNREACHABLE');
   } finally {
     try { server.close(); } catch {}
     await rm(work, { recursive: true, force: true });

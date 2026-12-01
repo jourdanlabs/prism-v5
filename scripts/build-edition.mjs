@@ -6,30 +6,66 @@
  * on public and sales tarballs before emitting the artifact.
  */
 import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { cp, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { scanDirectory } from './edition-scan.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const DEFAULT_BILLING_URL = 'https://omnis-billing.fly.dev';
 const EDITION_LABELS = Object.freeze({
   personal: 'OMNIS PRISM v5 (Personal)',
   public: 'OMNIS PRISM v5 (Public)',
   sales: 'OMNIS PRISM v5 (Forseti Sales Team)',
 });
 
+function readBillingUrlFile(explicitFile) {
+  const candidates = explicitFile
+    ? [resolve(explicitFile)]
+    : [
+        ...(process.env.OMNIS_BILLING_URL_FILE ? [resolve(process.env.OMNIS_BILLING_URL_FILE)] : []),
+        resolve(ROOT, '..', 'OMNIS-Suite', 'BILLING_URL.txt'),
+        join(homedir(), 'projects', 'OMNIS-Suite', 'BILLING_URL.txt'),
+      ];
+  for (const candidate of candidates) {
+    try {
+      const value = readFileSync(candidate, 'utf8').trim().replace(/\/+$/, '');
+      if (value) return value;
+    } catch {
+      // Try next candidate
+    }
+  }
+  return '';
+}
+
+function parseMaxGraceHours(raw) {
+  if (raw == null || String(raw).trim() === '') return 0;
+  const num = Number(raw);
+  if (!Number.isInteger(num) || num < 0) {
+    throw new Error(`Refused: invalid max offline grace hours "${raw}". Expected a non-negative integer.`);
+  }
+  return num;
+}
+
 function parseArgs(argv) {
   let edition = '';
   let outDir = join(ROOT, 'dist');
-  let billingUrl = (process.env.OMNIS_BILLING_URL_BUILD || 'https://omnis-billing.fly.dev').trim().replace(/\/+$/, '');
+  let explicitBillingUrl = null;
+  let explicitBillingUrlFile = '';
+  let maxOfflineGraceHoursRaw = process.env.OMNIS_MAX_OFFLINE_GRACE_HOURS_BUILD ?? '';
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === '--edition') {
       edition = String(argv[++i] ?? '').trim().toLowerCase();
     } else if (argv[i] === '--out-dir') {
       outDir = resolve(String(argv[++i] ?? ''));
     } else if (argv[i] === '--billing-url') {
-      billingUrl = String(argv[++i] ?? '').trim().replace(/\/+$/, '');
+      explicitBillingUrl = String(argv[++i] ?? '').trim().replace(/\/+$/, '');
+    } else if (argv[i] === '--billing-url-file') {
+      explicitBillingUrlFile = String(argv[++i] ?? '').trim();
+    } else if (argv[i] === '--max-offline-grace-hours') {
+      maxOfflineGraceHoursRaw = String(argv[++i] ?? '').trim();
     } else {
       throw new Error(`Unknown argument: ${argv[i]}`);
     }
@@ -37,14 +73,19 @@ function parseArgs(argv) {
   if (!Object.hasOwn(EDITION_LABELS, edition)) {
     throw new Error(`Refused: invalid edition "${edition}". Expected one of: personal, public, sales.`);
   }
+  const envBillingUrl = (process.env.OMNIS_BILLING_URL_BUILD ?? '').trim().replace(/\/+$/, '');
+  const billingUrl = explicitBillingUrl !== null
+    ? explicitBillingUrl
+    : (envBillingUrl || readBillingUrlFile(explicitBillingUrlFile) || DEFAULT_BILLING_URL);
+  const maxOfflineGraceHours = parseMaxGraceHours(maxOfflineGraceHoursRaw);
   if ((edition === 'public' || edition === 'sales') && !billingUrl) {
     throw new Error('Refused: public and sales builds require a non-empty billing URL.');
   }
-  return { edition, outDir, billingUrl };
+  return { edition, outDir, billingUrl, maxOfflineGraceHours };
 }
 
 async function main() {
-  const { edition, outDir, billingUrl } = parseArgs(process.argv.slice(2));
+  const { edition, outDir, billingUrl, maxOfflineGraceHours } = parseArgs(process.argv.slice(2));
   const stageRoot = await mkdtemp(join(tmpdir(), `prism-v5-build-${edition}-`));
   const stagePkg = join(stageRoot, 'pkg');
   const unpackDir = join(stageRoot, 'verify');
@@ -67,6 +108,7 @@ async function main() {
       `export const EDITION_LABEL = ${JSON.stringify(EDITION_LABELS[edition])};`,
       "export const PRODUCT_VERSION = '5.0.0';",
       `export const BILLING_URL = ${JSON.stringify(edition === 'personal' ? '' : billingUrl)};`,
+      `export const MAX_OFFLINE_GRACE_HOURS = ${maxOfflineGraceHours};`,
       '',
     ].join('\n');
     await writeFile(join(stagePkg, 'src/edition.js'), editionJs, 'utf8');

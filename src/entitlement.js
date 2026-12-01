@@ -2,7 +2,15 @@ import { createHash } from 'node:crypto';
 import { chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { BILLING_URL as BAKED_BILLING_URL, EDITION as BAKED_EDITION } from './edition.js';
+import {
+  BILLING_URL as BAKED_BILLING_URL,
+  EDITION as BAKED_EDITION,
+  MAX_OFFLINE_GRACE_HOURS as BAKED_MAX_OFFLINE_GRACE_HOURS,
+} from './edition.js';
+
+function clampNonNegativeInt(raw) {
+  return Number.isFinite(Number(raw)) ? Math.max(0, Math.floor(Number(raw))) : 0;
+}
 
 function sha256Hex(value) {
   return createHash('sha256').update(String(value)).digest('hex');
@@ -35,7 +43,7 @@ export async function loadStoredSessionToken(sessionPath = defaultSessionPath())
 export async function loginAndSaveSession({
   email,
   password,
-  billingUrl = process.env.OMNIS_BILLING_URL || BAKED_BILLING_URL,
+  billingUrl = (process.env.OMNIS_BILLING_URL ?? '').trim() || BAKED_BILLING_URL,
   sessionPath = defaultSessionPath(),
   fetchImpl = globalThis.fetch,
   timeoutMs = 10_000,
@@ -92,11 +100,12 @@ export async function loginAndSaveSession({
  */
 export async function verifyEntitlement({
   edition = BAKED_EDITION,
-  billingUrl = process.env.OMNIS_BILLING_URL || BAKED_BILLING_URL,
+  billingUrl = (process.env.OMNIS_BILLING_URL ?? '').trim() || BAKED_BILLING_URL,
   billingToken = process.env.OMNIS_BILLING_TOKEN ?? '',
   sessionPath = defaultSessionPath(),
   fetchImpl = globalThis.fetch,
   cachePath = process.env.OMNIS_ENTITLEMENT_CACHE_PATH || defaultCachePath(),
+  maxOfflineGraceHours = BAKED_MAX_OFFLINE_GRACE_HOURS,
   timeoutMs = 5000,
   nowMs = Date.now(),
 } = {}) {
@@ -122,10 +131,11 @@ export async function verifyEntitlement({
     return {
       ok: false,
       code: 'ENTITLEMENT_TOKEN_REQUIRED',
-      message: 'Sign in with your OMNIS account (`prism-v5 login <email> <password>`) to verify active subscription entitlement.',
+      message: 'Sign in with your OMNIS account (`prism-v5 login <email>`) to verify active subscription entitlement.',
     };
   }
 
+  const capHours = clampNonNegativeInt(maxOfflineGraceHours);
   const tokenHash = sha256Hex(token);
   const endpoint = `${baseUrl}/api/entitlement`;
   const controller = new AbortController();
@@ -165,9 +175,8 @@ export async function verifyEntitlement({
       };
     }
 
-    const offlineGraceHours = Number.isFinite(Number(body.offlineGraceHours))
-      ? Math.max(0, Math.floor(Number(body.offlineGraceHours)))
-      : 0;
+    const serverGraceHours = clampNonNegativeInt(body.offlineGraceHours);
+    const offlineGraceHours = Math.min(serverGraceHours, capHours);
 
     if (cachePath && offlineGraceHours > 0) {
       await mkdir(dirname(cachePath), { recursive: true });
@@ -181,6 +190,8 @@ export async function verifyEntitlement({
         }),
         'utf8',
       );
+    } else if (cachePath) {
+      await rm(cachePath, { force: true }).catch(() => {});
     }
 
     return {
@@ -192,14 +203,16 @@ export async function verifyEntitlement({
     };
   } catch (err) {
     clearTimeout(timer);
-    if (cachePath) {
+    if (cachePath && capHours > 0) {
       try {
         const cached = JSON.parse(await readFile(cachePath, 'utf8'));
-        const graceMs = Number(cached.offlineGraceHours ?? 0) * 3600 * 1000;
+        const effectiveGraceHours = Math.min(clampNonNegativeInt(cached.offlineGraceHours), capHours);
+        const graceMs = effectiveGraceHours * 3600 * 1000;
         if (
           cached.billingUrl === baseUrl
           && cached.tokenHash === tokenHash
           && graceMs > 0
+          && Number.isFinite(Number(cached.verifiedAtMs))
           && nowMs >= Number(cached.verifiedAtMs)
           && nowMs - Number(cached.verifiedAtMs) <= graceMs
         ) {
@@ -207,7 +220,7 @@ export async function verifyEntitlement({
             ok: true,
             entitled: true,
             mode: 'offline-grace',
-            offlineGraceHours: Number(cached.offlineGraceHours),
+            offlineGraceHours: effectiveGraceHours,
           };
         }
       } catch {

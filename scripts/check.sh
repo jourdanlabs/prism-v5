@@ -34,6 +34,7 @@ cp "$ROOT/dist/omnis-prism-v5-5.0.0-public.tgz" "$FRESH_ROOT/pkg.tgz"
   echo "FRESH_EDITION=$EDITION_OUT"
   echo "$EDITION_OUT" | grep -q '"edition":"public"'
   echo "$EDITION_OUT" | grep -q '"billingUrl":"https://omnis-billing.fly.dev"'
+  echo "$EDITION_OUT" | grep -q '"maxOfflineGraceHours":0'
 
   # R3 S2: fresh-HOME with env -i and NO login MUST refuse mcp
   set +e
@@ -45,7 +46,16 @@ cp "$ROOT/dist/omnis-prism-v5-5.0.0-public.tgz" "$FRESH_ROOT/pkg.tgz"
   echo "$UNAUTH_OUT" | grep -q 'ENTITLEMENT_TOKEN_REQUIRED'
   echo "FRESH_UNAUTH_REFUSAL=PASS"
 
-  # R3 S2: after login on active plan, mcp works cleanly
+  # R3: password passed as CLI argument MUST be refused
+  set +e
+  PW_ARG_ERR="$(env -i HOME="$FRESH_HOME" PATH="$PATH" ./node_modules/.bin/prism-v5 login smoke@example.test cli-arg-secret 2>&1)"
+  PW_ARG_RC=$?
+  set -e
+  test "$PW_ARG_RC" -ne 0
+  echo "$PW_ARG_ERR" | grep -qi 'Refused: password must not be passed as a CLI argument'
+  echo "CLI_PASSWORD_ARG_REFUSAL=PASS"
+
+  # R3 S2: after login on active plan (password via stdin), mcp works cleanly
   node - "$FRESH_HOME" "$FRESH_APP/node_modules/.bin/prism-v5" <<'JS'
     import { createServer } from 'node:http';
     import { spawn } from 'node:child_process';
@@ -76,7 +86,7 @@ cp "$ROOT/dist/omnis-prism-v5-5.0.0-public.tgz" "$FRESH_ROOT/pkg.tgz"
       if (stdinText) c.stdin.write(stdinText);
       c.stdin.end();
     });
-    const login = await runBin(['login', 'smoke@example.test', 'strong-pass-2026']);
+    const login = await runBin(['login', 'smoke@example.test', '--password-stdin'], 'strong-pass-2026\n');
     if (login.code !== 0) { console.error('LOGIN FAIL:', login.err, login.out); process.exit(1); }
     const mcp = await runBin(['mcp'],
       '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"fresh-smoke","version":"1.0"}}}\n' +
