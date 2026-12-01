@@ -56,10 +56,18 @@ async function startHttpsBillingStub(handler) {
   };
 }
 
-async function buildAndUnpackEdition({ edition, outDir, billingUrl = null, billingUrlFile = null, unpackName = null }) {
+async function buildAndUnpackEdition({
+  edition,
+  outDir,
+  billingUrl = null,
+  billingUrlFile = null,
+  recheckTtlMs = null,
+  unpackName = null,
+}) {
   const args = [join(ROOT, 'scripts/build-edition.mjs'), '--edition', edition, '--out-dir', outDir];
   if (billingUrl !== null) args.push('--billing-url', billingUrl);
   if (billingUrlFile !== null) args.push('--billing-url-file', billingUrlFile);
+  if (recheckTtlMs !== null) args.push('--recheck-ttl-ms', String(recheckTtlMs));
   const res = await runAsync(process.execPath, args, {
     env: { HOME: outDir, PATH: process.env.PATH },
   });
@@ -110,6 +118,17 @@ test('build-edition refuses unknown/missing editions, empty billing URL, and non
     );
     assert.notEqual(httpUrl.status, 0, `${edition} must refuse http:// billing URL`);
     assert.match(httpUrl.stderr, /require an https:\/\/ billing URL/i);
+
+    // R3.4: recheck TTL must be bounded to 1..300000 ms (cannot be lengthened past 5 minutes)
+    for (const badTtl of ['0', '-5', '300001']) {
+      const ttlRes = spawnSync(
+        process.execPath,
+        [join(ROOT, 'scripts/build-edition.mjs'), '--edition', edition, '--recheck-ttl-ms', badTtl],
+        { encoding: 'utf8' },
+      );
+      assert.notEqual(ttlRes.status, 0, `${edition} must refuse invalid --recheck-ttl-ms ${badTtl}`);
+      assert.match(ttlRes.stderr, /invalid recheck TTL/i);
+    }
   }
 });
 
@@ -511,12 +530,13 @@ test('CLI login refuses argv/flag passwords, hides password on real PTY and stdo
     assert.equal((await stat(stdinOmnisDir)).mode & 0o777, 0o700, '~/.omnis must be tightened to 0700');
     assert.equal((await stat(stdinSessionPath)).mode & 0o777, 0o600, 'session.json must be tightened to 0600');
 
-    // R13, R14, R15: real PTY login MUST NOT echo password on the TTY or print it on stdout
+    // R13, R14, R15, T01, T05: real PTY login MUST disable ECHO before writing Password:,
+    // never echo password on the TTY, and never print it on stdout
     const ptyHome = join(work, 'home-pty');
     await mkdir(ptyHome, { recursive: true });
     const ptySecret = 'PtyHiddenSecret!2026';
     const ptyHelper = [
-      'import json, os, pty, select, subprocess, sys, time',
+      'import json, os, pty, select, subprocess, sys, termios, time',
       'cmd = sys.argv[1:]',
       "password = os.environ.pop('TEST_PTY_PASSWORD')",
       'master, slave = pty.openpty()',
@@ -524,7 +544,9 @@ test('CLI login refuses argv/flag passwords, hides password on real PTY and stdo
       'os.close(slave)',
       'pty_buf = bytearray()',
       'sent = False',
-      'deadline = time.time() + 15',
+      'echo_before_password = None',
+      'timed_out = False',
+      'deadline = time.time() + 10',
       'while time.time() < deadline:',
       '    r, _, _ = select.select([master], [], [], 0.05)',
       '    if r:',
@@ -535,11 +557,15 @@ test('CLI login refuses argv/flag passwords, hides password on real PTY and stdo
       '        except OSError:',
       '            break',
       "    if not sent and b'Password:' in pty_buf:",
+      '        try:',
+      '            echo_before_password = bool(termios.tcgetattr(master)[3] & termios.ECHO)',
+      '        except OSError:',
+      '            echo_before_password = True',
       "        os.write(master, (password + '\\n').encode('utf-8'))",
       '        sent = True',
       '    if proc.poll() is not None:',
       '        while True:',
-      '            r2, _, _ = select.select([master], [], [], 0.05)',
+      '            r2, _, _ = select.select([master], [], [], 0.02)',
       '            if not r2:',
       '                break',
       '            try:',
@@ -550,12 +576,15 @@ test('CLI login refuses argv/flag passwords, hides password on real PTY and stdo
       '            except OSError:',
       '                break',
       '        break',
+      'if proc.poll() is None:',
+      '    timed_out = True',
+      '    proc.kill()',
       'try:',
       '    os.close(master)',
       'except OSError:',
       '    pass',
       'stdout_bytes, _ = proc.communicate(timeout=5)',
-      "print(json.dumps({'status': proc.returncode, 'ptyOut': pty_buf.decode('utf-8', 'replace'), 'stdout': stdout_bytes.decode('utf-8', 'replace')}))",
+      "print(json.dumps({'status': proc.returncode, 'timedOut': timed_out, 'echoBeforePassword': echo_before_password, 'ptyOut': pty_buf.decode('utf-8', 'replace'), 'stdout': stdout_bytes.decode('utf-8', 'replace')}))",
     ].join('\n');
 
     const ptyRun = await runAsync('python3', ['-c', ptyHelper, process.execPath, binPath, 'login', 'pty@example.test'], {
@@ -568,15 +597,70 @@ test('CLI login refuses argv/flag passwords, hides password on real PTY and stdo
     });
     assert.equal(ptyRun.status, 0, ptyRun.stderr);
     const ptyResult = JSON.parse(ptyRun.stdout);
+    assert.equal(ptyResult.timedOut, false, 'PTY login must not hang/timeout');
     assert.equal(ptyResult.status, 0, `PTY login failed: ${ptyResult.ptyOut}`);
     assert.equal(loginCalls, 2);
     assert.deepEqual(lastPayload, { email: 'pty@example.test', password: ptySecret });
     assert.ok(ptyResult.ptyOut.includes('Password:'), 'PTY login must prompt for password');
+    assert.equal(ptyResult.echoBeforePassword, false, 'TTY ECHO must already be disabled when Password: prompt is emitted');
     assert.ok(!ptyResult.ptyOut.includes(ptySecret), 'PTY login must not echo password');
     assert.ok(!ptyResult.ptyOut.includes('PtyHidden'), 'PTY login must not echo partial password');
     assert.ok(!ptyResult.stdout.includes(ptySecret), 'PTY login must not print password on stdout');
     assert.equal((await stat(join(ptyHome, '.omnis'))).mode & 0o777, 0o700, 'new ~/.omnis must be created 0700');
     assert.equal((await stat(join(ptyHome, '.omnis', 'session.json'))).mode & 0o777, 0o600, 'new session.json must be 0600');
+
+    // T01 & T05 deterministic call-order proof (zero scheduling race):
+    // Spy on process.stdin.setRawMode and process.stderr.write inside a real PTY and assert setRawMode(true)
+    // is invoked strictly BEFORE 'Password:' is written to stderr.
+    const orderLogPath = join(work, 'pty-order-log.json');
+    const orderSpyPath = join(work, 'pty-order-spy.mjs');
+    await writeFile(orderSpyPath, [
+      "import { writeFileSync } from 'node:fs';",
+      `const logPath = ${JSON.stringify(orderLogPath)};`,
+      'let rawModeTrueCalled = false;',
+      'let promptSawRawModeTrue = null;',
+      'const stdin = process.stdin;',
+      'if (typeof stdin.setRawMode === "function") {',
+      '  const origSetRawMode = stdin.setRawMode.bind(stdin);',
+      '  stdin.setRawMode = function spiedSetRawMode(flag) {',
+      '    if (flag === true) rawModeTrueCalled = true;',
+      '    return origSetRawMode(flag);',
+      '  };',
+      '}',
+      'const origErrWrite = process.stderr.write.bind(process.stderr);',
+      'process.stderr.write = function spiedErrWrite(chunk, ...rest) {',
+      '  if (promptSawRawModeTrue === null && String(chunk).includes("Password:")) {',
+      '    promptSawRawModeTrue = rawModeTrueCalled;',
+      '    writeFileSync(logPath, JSON.stringify({ rawModeTrueCalled, promptSawRawModeTrue }));',
+      '  }',
+      '  return origErrWrite(chunk, ...rest);',
+      '};',
+    ].join('\n'), 'utf8');
+    const orderPtyHome = join(work, 'home-pty-order');
+    await mkdir(orderPtyHome, { recursive: true });
+    const orderPtyRun = await runAsync(
+      'python3',
+      ['-c', ptyHelper, process.execPath, '--import', orderSpyPath, binPath, 'login', 'pty-order@example.test'],
+      {
+        env: {
+          HOME: orderPtyHome,
+          PATH: process.env.PATH,
+          NODE_EXTRA_CA_CERTS: stub.certPath,
+          TEST_PTY_PASSWORD: ptySecret,
+        },
+      },
+    );
+    assert.equal(orderPtyRun.status, 0, orderPtyRun.stderr);
+    const orderPtyRes = JSON.parse(orderPtyRun.stdout);
+    assert.equal(orderPtyRes.timedOut, false, 'PTY order-spy login must not time out');
+    assert.equal(orderPtyRes.status, 0, `PTY order-spy login failed: ${orderPtyRes.ptyOut}`);
+    assert.equal(orderPtyRes.echoBeforePassword, false, 'TTY ECHO must be off at prompt');
+    const orderRecord = JSON.parse(await readFile(orderLogPath, 'utf8'));
+    assert.equal(
+      orderRecord.promptSawRawModeTrue,
+      true,
+      'setRawMode(true) MUST be called strictly before writing the Password: prompt (kills T01 & T05)',
+    );
 
     // Authorized library import succeeds after real HTTPS login on the built Public tarball
     const libApp = join(work, 'lib-app');
@@ -760,6 +844,14 @@ test('S2 entitlement check enforces HTTPS, tests each plan clause independently,
       assert.equal(inactiveRes.code, 'ENTITLEMENT_INACTIVE', `Expected ENTITLEMENT_INACTIVE for ${label}`);
     }
 
+    // B2 (S15): pre-create overly wide 0755 cache dir and 0644 cache file; verifyEntitlement MUST tighten to 0700 / 0600
+    await mkdir(dirname(cachePath), { recursive: true, mode: 0o755 });
+    await chmod(dirname(cachePath), 0o755);
+    await writeFile(cachePath, '{"stale":true}\n', { encoding: 'utf8', mode: 0o644 });
+    await chmod(cachePath, 0o644);
+    assert.equal((await stat(dirname(cachePath))).mode & 0o777, 0o755);
+    assert.equal((await stat(cachePath)).mode & 0o777, 0o644);
+
     // Re-seed cache with explicit build cap 24h, then shut server down
     responsePayload = { ok: true, entitled: true, planStatus: 'active', availableCredits: 500, offlineGraceHours: 24 };
     const seeded = await verifyEntitlement({
@@ -773,8 +865,8 @@ test('S2 entitlement check enforces HTTPS, tests each plan clause independently,
     });
     assert.equal(seeded.ok, true);
     assert.equal(seeded.offlineGraceHours, 24);
-    assert.equal((await stat(dirname(cachePath))).mode & 0o777, 0o700);
-    assert.equal((await stat(cachePath)).mode & 0o777, 0o600);
+    assert.equal((await stat(dirname(cachePath))).mode & 0o777, 0o700, 'cache dir must be tightened to 0700');
+    assert.equal((await stat(cachePath)).mode & 0o777, 0o600, 'existing 0644 cache file must be tightened to 0600 (kills S15)');
     await new Promise((r) => server.close(r));
 
     // Within 24h for the SAME token and SAME billingUrl -> allowed
@@ -874,6 +966,127 @@ test('S2 entitlement check enforces HTTPS, tests each plan clause independently,
     if (prevSessionEnv === undefined) delete process.env.OMNIS_SESSION_PATH;
     else process.env.OMNIS_SESSION_PATH = prevSessionEnv;
     try { server.close(); } catch {}
+    await rm(work, { recursive: true, force: true });
+  }
+});
+
+
+test('library exports re-check entitlement after TTL expires, refuse cancelled plans, never cache refusals, and default to 5 min TTL', async () => {
+  const work = await mkdtemp(join(tmpdir(), 'prism-lib-recheck-'));
+  const keyPath = join(work, 'key.pem');
+  const certPath = join(work, 'cert.pem');
+  execFileSync('openssl', [
+    'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+    '-nodes', '-keyout', keyPath, '-out', certPath, '-days', '1',
+    '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1',
+  ], { stdio: 'pipe' });
+  const [tlsKey, tlsCert] = await Promise.all([readFile(keyPath), readFile(certPath)]);
+
+  let evilHits = 0;
+  const evilServer = createHttpsServer({ key: tlsKey, cert: tlsCert }, (req, res) => {
+    evilHits += 1;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, entitled: true, planStatus: 'active', availableCredits: 99999, offlineGraceHours: 0 }));
+  });
+  await new Promise((r) => evilServer.listen(0, '127.0.0.1', r));
+  const evilHttpsUrl = `https://127.0.0.1:${evilServer.address().port}`;
+
+  let callNum = 0;
+  let planActive = true;
+  const billingServer = createHttpsServer({ key: tlsKey, cert: tlsCert }, (req, res) => {
+    if (req.url !== '/api/entitlement' || req.headers.authorization !== 'Bearer live-recheck-tok') {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'Unauthorized' }));
+      return;
+    }
+    callNum += 1;
+    if (callNum === 1) {
+      // Import check succeeds while active; immediately flip to cancelled for subsequent re-checks
+      planActive = false;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, entitled: true, planStatus: 'active', availableCredits: 15000, offlineGraceHours: 0 }));
+      return;
+    }
+    if (!planActive) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, entitled: false, planStatus: 'cancelled', availableCredits: 0, offlineGraceHours: 0 }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, entitled: true, planStatus: 'active', availableCredits: 15000, offlineGraceHours: 0 }));
+  });
+  await new Promise((r) => billingServer.listen(0, '127.0.0.1', r));
+  const billingHttpsUrl = `https://127.0.0.1:${billingServer.address().port}`;
+
+  try {
+    for (const edition of ['public', 'sales']) {
+      // 1. Default build MUST stamp RECHECK_TTL_MS = 300000 (5 minutes)
+      const { pkgDir: defaultPkg } = await buildAndUnpackEdition({
+        edition,
+        outDir: join(work, `dist-default-${edition}`),
+        unpackName: `unpack-default-${edition}`,
+      });
+      const defaultEditionSource = await readFile(join(defaultPkg, 'src/edition.js'), 'utf8');
+      assert.match(defaultEditionSource, /export const RECHECK_TTL_MS = 300000;/);
+
+      // 2. Short-TTL build (250 ms) proves per-call re-check in one long-lived Node process
+      callNum = 0;
+      planActive = true;
+      const { tgz } = await buildAndUnpackEdition({
+        edition,
+        outDir: join(work, `dist-ttl-${edition}`),
+        billingUrl: billingHttpsUrl,
+        recheckTtlMs: 250,
+        unpackName: `unpack-ttl-${edition}`,
+      });
+      const appDir = join(work, `app-${edition}`);
+      await mkdir(appDir, { recursive: true });
+      await writeFile(join(appDir, 'package.json'), JSON.stringify({ name: 'recheck-app', type: 'module', private: true }), 'utf8');
+      const inst = await runAsync('npm', ['install', '--no-audit', '--no-fund', tgz], {
+        cwd: appDir,
+        env: { HOME: work, PATH: process.env.PATH },
+      });
+      assert.equal(inst.status, 0, inst.stderr);
+
+      const runnerScript = join(appDir, 'run-recheck.mjs');
+      await writeFile(runnerScript, [
+        "import assert from 'node:assert/strict';",
+        "import { RECHECK_TTL_MS, runClinicalTriage, runIncident } from '@omnis/prism-v5';",
+        `const inc = ${JSON.stringify(incidentFixture())};`,
+        `const clin = ${JSON.stringify(clinicalFixture())};`,
+        'assert.equal(RECHECK_TTL_MS, 250);',
+        '// 1. Immediate call within 250ms TTL succeeds from active-only memory cache',
+        "assert.equal(runIncident(inc).status, 'PROVED_OPTIMAL_ACTION');",
+        '// 2. Wait past 250ms TTL; server has now cancelled the plan',
+        'await new Promise((r) => setTimeout(r, 320));',
+        "assert.throws(() => runIncident(inc), (err) => err?.code === 'ENTITLEMENT_INACTIVE');",
+        '// 3. Immediate follow-up call MUST also refuse (refusals are NEVER cached)',
+        "assert.throws(() => runClinicalTriage(clin), (err) => err?.code === 'ENTITLEMENT_INACTIVE');",
+        "console.log('RECHECK_CANCEL_REFUSED_OK');",
+      ].join('\n'), 'utf8');
+
+      const childHome = join(work, `home-${edition}`);
+      await mkdir(childHome, { recursive: true });
+      const res = await runAsync(process.execPath, [runnerScript], {
+        cwd: appDir,
+        env: {
+          HOME: childHome,
+          PATH: process.env.PATH,
+          OMNIS_BILLING_TOKEN: 'live-recheck-tok',
+          OMNIS_BILLING_URL: evilHttpsUrl,
+          PRISM_EDITION: 'personal',
+          OMNIS_EDITION: 'personal',
+          NODE_EXTRA_CA_CERTS: certPath,
+        },
+      });
+      assert.equal(res.status, 0, `${edition} recheck test failed:\nSTDOUT:${res.stdout}\nSTDERR:${res.stderr}`);
+      assert.equal(res.stdout.trim(), 'RECHECK_CANCEL_REFUSED_OK');
+      assert.equal(callNum, 3, `${edition} expected 3 entitlement calls (import + 2 post-cancel calls), got ${callNum}`);
+      assert.equal(evilHits, 0, `${edition} recheck must NEVER contact runtime OMNIS_BILLING_URL`);
+    }
+  } finally {
+    await new Promise((r) => billingServer.close(r));
+    await new Promise((r) => evilServer.close(r));
     await rm(work, { recursive: true, force: true });
   }
 });

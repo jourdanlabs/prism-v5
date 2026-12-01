@@ -15,6 +15,7 @@ import { scanDirectory } from './edition-scan.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const DEFAULT_BILLING_URL = 'https://omnis-billing.fly.dev';
+const DEFAULT_RECHECK_TTL_MS = 300_000;
 const EDITION_LABELS = Object.freeze({
   personal: 'OMNIS PRISM v5 (Personal)',
   public: 'OMNIS PRISM v5 (Public)',
@@ -49,12 +50,22 @@ function parseMaxGraceHours(raw) {
   return num;
 }
 
+function parseRecheckTtlMs(raw) {
+  if (raw == null || String(raw).trim() === '') return DEFAULT_RECHECK_TTL_MS;
+  const num = Number(raw);
+  if (!Number.isInteger(num) || num < 1 || num > DEFAULT_RECHECK_TTL_MS) {
+    throw new Error(`Refused: invalid recheck TTL "${raw}". Expected an integer between 1 and ${DEFAULT_RECHECK_TTL_MS} ms.`);
+  }
+  return num;
+}
+
 function parseArgs(argv) {
   let edition = '';
   let outDir = join(ROOT, 'dist');
   let explicitBillingUrl = null;
   let explicitBillingUrlFile = '';
   let maxOfflineGraceHoursRaw = process.env.OMNIS_MAX_OFFLINE_GRACE_HOURS_BUILD ?? '';
+  let recheckTtlMsRaw = '';
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === '--edition') {
       edition = String(argv[++i] ?? '').trim().toLowerCase();
@@ -66,6 +77,8 @@ function parseArgs(argv) {
       explicitBillingUrlFile = String(argv[++i] ?? '').trim();
     } else if (argv[i] === '--max-offline-grace-hours') {
       maxOfflineGraceHoursRaw = String(argv[++i] ?? '').trim();
+    } else if (argv[i] === '--recheck-ttl-ms') {
+      recheckTtlMsRaw = String(argv[++i] ?? '').trim();
     } else {
       throw new Error(`Unknown argument: ${argv[i]}`);
     }
@@ -78,17 +91,18 @@ function parseArgs(argv) {
     ? explicitBillingUrl
     : (envBillingUrl || readBillingUrlFile(explicitBillingUrlFile) || DEFAULT_BILLING_URL);
   const maxOfflineGraceHours = parseMaxGraceHours(maxOfflineGraceHoursRaw);
+  const recheckTtlMs = parseRecheckTtlMs(recheckTtlMsRaw);
   if ((edition === 'public' || edition === 'sales') && !billingUrl) {
     throw new Error('Refused: public and sales builds require a non-empty billing URL.');
   }
   if ((edition === 'public' || edition === 'sales') && !billingUrl.startsWith('https://')) {
     throw new Error(`Refused: public and sales builds require an https:// billing URL (got "${billingUrl}").`);
   }
-  return { edition, outDir, billingUrl, maxOfflineGraceHours };
+  return { edition, outDir, billingUrl, maxOfflineGraceHours, recheckTtlMs };
 }
 
 async function main() {
-  const { edition, outDir, billingUrl, maxOfflineGraceHours } = parseArgs(process.argv.slice(2));
+  const { edition, outDir, billingUrl, maxOfflineGraceHours, recheckTtlMs } = parseArgs(process.argv.slice(2));
   const stageRoot = await mkdtemp(join(tmpdir(), `prism-v5-build-${edition}-`));
   const stagePkg = join(stageRoot, 'pkg');
   const unpackDir = join(stageRoot, 'verify');
@@ -112,13 +126,14 @@ async function main() {
       "export const PRODUCT_VERSION = '5.0.0';",
       `export const BILLING_URL = ${JSON.stringify(edition === 'personal' ? '' : billingUrl)};`,
       `export const MAX_OFFLINE_GRACE_HOURS = ${maxOfflineGraceHours};`,
+      `export const RECHECK_TTL_MS = ${recheckTtlMs};`,
       '',
     ].join('\n');
     await writeFile(join(stagePkg, 'src/edition.js'), editionJs, 'utf8');
 
-    // R3.1: In public and sales builds, close the unauthenticated library export side door:
+    // R3.1/R3.4: In public and sales builds, close the unauthenticated library export side door:
     // 1. Restrict package.json "exports" to "." only (no direct ./core/* or ./packs/* bypasses).
-    // 2. Enforce always-on S2 entitlement before src/index.js yields any exported functions.
+    // 2. Enforce always-on S2 entitlement at import AND per-call (active-only in-memory TTL baked at build time).
     if (edition === 'public' || edition === 'sales') {
       const pkgJsonPath = join(stagePkg, 'package.json');
       const pkgJson = JSON.parse(readFileSync(pkgJsonPath, 'utf8'));
@@ -126,8 +141,19 @@ async function main() {
       await writeFile(pkgJsonPath, JSON.stringify(pkgJson, null, 2) + '\n', 'utf8');
 
       const gatedIndexJs = [
-        "import { BILLING_URL, EDITION } from './edition.js';",
+        "import { execFileSync } from 'node:child_process';",
+        "import { dirname, join } from 'node:path';",
+        "import { fileURLToPath } from 'node:url';",
+        "import { BILLING_URL, EDITION, RECHECK_TTL_MS } from './edition.js';",
         "import { verifyEntitlement } from './entitlement.js';",
+        "import * as _rational from './core/rational.js';",
+        "import { simplexLP as _simplexLP } from './core/simplex-lp.js';",
+        "import * as _credalDag from './core/credal-dag.js';",
+        "import { decideDominance as _decideDominance } from './core/dominance.js';",
+        "import * as _voi from './core/voi.js';",
+        "import * as _receipt from './core/receipt.js';",
+        "import { runIncident as _runIncident, INCIDENT_PROBES } from './packs/incident.js';",
+        "import { runClinicalTriage as _runClinicalTriage } from './packs/clinical-bayes.js';",
         '',
         'const entitlement = await verifyEntitlement({',
         '  edition: EDITION,',
@@ -140,15 +166,77 @@ async function main() {
         '  throw err;',
         '}',
         '',
-        "export { EDITION, EDITION_LABEL, PRODUCT_VERSION, ALLOWED_EDITIONS } from './edition.js';",
-        "export * from './core/rational.js';",
-        "export { simplexLP } from './core/simplex-lp.js';",
-        "export { buildCredal, describeBelief, frechet, posteriorBounds, solveCredal, validateDag } from './core/credal-dag.js';",
-        "export { decideDominance } from './core/dominance.js';",
-        "export { decideAndPlanVoI, planVoI } from './core/voi.js';",
-        "export { canonicalJson, createReceipt, verifyReceipt } from './core/receipt.js';",
-        "export { runIncident, INCIDENT_PROBES } from './packs/incident.js';",
-        "export { runClinicalTriage } from './packs/clinical-bayes.js';",
+        "const _recheckScript = join(dirname(fileURLToPath(import.meta.url)), 'recheck-entitlement.mjs');",
+        'let _lastVerifiedAtMs = Date.now();',
+        '',
+        'function _assertEntitledSync() {',
+        '  const now = Date.now();',
+        '  if (_lastVerifiedAtMs > 0 && now >= _lastVerifiedAtMs && now - _lastVerifiedAtMs < RECHECK_TTL_MS) {',
+        '    return;',
+        '  }',
+        '  let parsed = null;',
+        '  try {',
+        "    const out = execFileSync(process.execPath, [_recheckScript], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });",
+        '    parsed = JSON.parse(out);',
+        '  } catch (execErr) {',
+        '    try {',
+        "      parsed = JSON.parse(String(execErr?.stdout ?? ''));",
+        '    } catch {',
+        '      parsed = null;',
+        '    }',
+        '  }',
+        '  if (!parsed || parsed.ok !== true) {',
+        '    _lastVerifiedAtMs = 0;',
+        "    const code = parsed?.code ?? 'ENTITLEMENT_UNREACHABLE';",
+        "    const message = parsed?.message ?? 'Unable to re-verify active OMNIS paid plan.';",
+        '    const err = new Error(`${code}: ${message}`);',
+        '    err.code = code;',
+        '    throw err;',
+        '  }',
+        '  _lastVerifiedAtMs = Date.now();',
+        '}',
+        '',
+        'function _gate(fn) {',
+        '  return function gatedExport(...args) {',
+        '    _assertEntitledSync();',
+        '    return fn(...args);',
+        '  };',
+        '}',
+        '',
+        "export { EDITION, EDITION_LABEL, PRODUCT_VERSION, ALLOWED_EDITIONS, RECHECK_TTL_MS } from './edition.js';",
+        'export const ZERO = _rational.ZERO;',
+        'export const ONE = _rational.ONE;',
+        'export const rational = _gate(_rational.rational);',
+        'export const parseExact = _gate(_rational.parseExact);',
+        'export const add = _gate(_rational.add);',
+        'export const neg = _gate(_rational.neg);',
+        'export const subtract = _gate(_rational.subtract);',
+        'export const multiply = _gate(_rational.multiply);',
+        'export const divide = _gate(_rational.divide);',
+        'export const abs = _gate(_rational.abs);',
+        'export const compare = _gate(_rational.compare);',
+        'export const eq = _gate(_rational.eq);',
+        'export const min = _gate(_rational.min);',
+        'export const max = _gate(_rational.max);',
+        'export const sum = _gate(_rational.sum);',
+        'export const fractionText = _gate(_rational.fractionText);',
+        'export const decimalPreview = _gate(_rational.decimalPreview);',
+        'export const simplexLP = _gate(_simplexLP);',
+        'export const buildCredal = _gate(_credalDag.buildCredal);',
+        'export const describeBelief = _gate(_credalDag.describeBelief);',
+        'export const frechet = _gate(_credalDag.frechet);',
+        'export const posteriorBounds = _gate(_credalDag.posteriorBounds);',
+        'export const solveCredal = _gate(_credalDag.solveCredal);',
+        'export const validateDag = _gate(_credalDag.validateDag);',
+        'export const decideDominance = _gate(_decideDominance);',
+        'export const decideAndPlanVoI = _gate(_voi.decideAndPlanVoI);',
+        'export const planVoI = _gate(_voi.planVoI);',
+        'export const canonicalJson = _gate(_receipt.canonicalJson);',
+        'export const createReceipt = _gate(_receipt.createReceipt);',
+        'export const verifyReceipt = _gate(_receipt.verifyReceipt);',
+        'export const runIncident = _gate(_runIncident);',
+        'export { INCIDENT_PROBES };',
+        'export const runClinicalTriage = _gate(_runClinicalTriage);',
         '',
       ].join('\n');
       await writeFile(join(stagePkg, 'src/index.js'), gatedIndexJs, 'utf8');
