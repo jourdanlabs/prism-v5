@@ -1,3 +1,4 @@
+export { EDITION, EDITION_LABEL, PRODUCT_VERSION, ALLOWED_EDITIONS } from './edition.js';
 export * from './core/rational.js';
 export { simplexLP } from './core/simplex-lp.js';
 export { buildCredal, describeBelief, frechet, posteriorBounds, solveCredal, validateDag } from './core/credal-dag.js';

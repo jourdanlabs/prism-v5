@@ -1,8 +1,20 @@
 {
   "name": "@omnis/prism-v5",
   "version": "5.0.0",
+  "description": "Exact credal value-of-information decision kernel, incident/clinical packs, Ed25519 receipts, and local MCP server (Forseti Research).",
+  "license": "LicenseRef-BUSL-1.1",
   "type": "module",
   "engines": { "node": ">=22" },
+  "files": [
+    "bin/",
+    "src/",
+    "test/fixtures.mjs",
+    "test/killshot-bench.mjs",
+    "LICENSE",
+    "NOTICE",
+    "README.md",
+    ".env.example"
+  ],
   "exports": {
     ".": "./src/index.js",
     "./core/*": "./src/core/*.js",
@@ -10,7 +22,12 @@
   },
   "bin": { "prism-v5": "./bin/prism-v5.mjs" },
   "scripts": {
-    "test": "node --test test/prism-v5.test.mjs",
-    "bench": "node bin/prism-v5.mjs bench"
+    "test": "node --test test/prism-v5.test.mjs test/edition-packaging.test.mjs",
+    "bench": "node bin/prism-v5.mjs bench",
+    "build:public": "node scripts/build-edition.mjs --edition public",
+    "build:sales": "node scripts/build-edition.mjs --edition sales",
+    "build:personal": "node scripts/build-edition.mjs --edition personal",
+    "scan": "node scripts/edition-scan.mjs .",
+    "check": "bash scripts/check.sh"
   }
 }

@@ -2,11 +2,41 @@
 
 COSMIC K5 implements the credal value-of-information kernel (`@omnis/credal-voi-kernel`) as the `@omnis/prism-v5` Node.js package. It solves multi-state decisions with exact interval probabilities and utilities. The Day-1 packs implement the structured incident and clinical Bayes paths from `08-OMNIS-INCIDENT.md` and Leg A of `04-OMNIS-EVIDENCE.md`.
 
-Requires Node.js 22 or later. The package uses Node built-ins and has no install step.
+**Licence:** Source-available under **Business Source License 1.1** (Licensor: Forseti Research; converts to Apache 2.0 after 4 years). See `LICENSE` and `NOTICE`.
+
+## Install & Editions
+
+Requires **Node.js 22 or later** (`node -v`). Zero external npm dependencies and zero API keys required.
+
+### Install from a release tarball (fresh machine)
 
 ```sh
-node --test test/prism-v5.test.mjs
-node bin/prism-v5.mjs bench
+# Global CLI install
+npm install -g ./omnis-prism-v5-5.0.0-public.tgz
+prism-v5 --edition
+prism-v5 --help
+prism-v5 bench
+
+# Or local project install
+npm install ./omnis-prism-v5-5.0.0-public.tgz
+npx prism-v5 --edition
+```
+
+### Build an edition tarball from source
+
+Editions are stamped at **build time** (`public`, `sales`, or `personal`) — never toggled at runtime. Public and Sales artifacts are automatically scanned for zero personal, host-path, or client leakage before emission.
+
+```sh
+npm run check          # full tests + bench + build/scan public & sales + fresh temp-HOME install smoke
+npm run build:public   # writes dist/omnis-prism-v5-5.0.0-public.tgz
+npm run build:sales    # writes dist/omnis-prism-v5-5.0.0-sales.tgz
+```
+
+### Run from a source checkout
+
+```sh
+npm test
+npm run bench
 ```
 
 ## Exact inference and decisions

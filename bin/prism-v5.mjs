@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { readFile } from 'node:fs/promises';
+import { EDITION, EDITION_LABEL, PRODUCT_VERSION } from '../src/edition.js';
 import { canonicalJson, createReceipt, verifyReceipt } from '../src/core/receipt.js';
 import { runIncident } from '../src/packs/incident.js';
 import { runClinicalTriage } from '../src/packs/clinical-bayes.js';
@@ -10,7 +11,9 @@ const usage = `Usage
   prism-v5 clinical <input.json|-> [--sign-key <private.pem>]
   prism-v5 verify <receipt.json|-> <pinned-public.pem>
   prism-v5 mcp [--sign-key <private.pem>] [--pinned-key <public.pem>]
-  prism-v5 bench`;
+  prism-v5 bench
+  prism-v5 --edition
+  prism-v5 --version`;
 
 async function jsonFrom(path) {
   if (path !== '-') return JSON.parse(await readFile(path, 'utf8'));
@@ -52,6 +55,10 @@ async function main([command, ...args]) {
   } else if (command === 'bench' && args.length === 0) {
     const { runBenchmark } = await import('../test/killshot-bench.mjs');
     if (!runBenchmark()) process.exitCode = 1;
+  } else if (command === '--edition' && args.length === 0) {
+    console.log(canonicalJson({ edition: EDITION, label: EDITION_LABEL, version: PRODUCT_VERSION }));
+  } else if ((command === '--version' || command === '-v') && args.length === 0) {
+    console.log(`${PRODUCT_VERSION} (${EDITION})`);
   } else if (command === '--help' || command === '-h') {
     console.log(usage);
   } else {
