@@ -1051,38 +1051,117 @@ test('library exports re-check entitlement after TTL expires, refuse cancelled p
       const runnerScript = join(appDir, 'run-recheck.mjs');
       await writeFile(runnerScript, [
         "import assert from 'node:assert/strict';",
-        "import { RECHECK_TTL_MS, runClinicalTriage, runIncident } from '@omnis/prism-v5';",
+        "import * as prism from '@omnis/prism-v5';",
         `const inc = ${JSON.stringify(incidentFixture())};`,
         `const clin = ${JSON.stringify(clinicalFixture())};`,
-        'assert.equal(RECHECK_TTL_MS, 250);',
+        "const credalIn = { states: ['a', 'b'], priors: { a: '1/2', b: '1/2' } };",
+        "const voiIn = { states: ['a', 'b'], priors: { a: '1/2', b: '1/2' }, actions: [{ id: 'x', payoffs: [1, 0] }, { id: 'y', payoffs: [0, 1] }] };",
+        "const lpIn = { c: [1], A: [[1]], b: [1] };",
+        'assert.equal(prism.RECHECK_TTL_MS, 250);',
         '// 1. Immediate call within 250ms TTL succeeds from active-only memory cache',
-        "assert.equal(runIncident(inc).status, 'PROVED_OPTIMAL_ACTION');",
+        "assert.equal(prism.runIncident(inc).status, 'PROVED_OPTIMAL_ACTION');",
         '// 2. Wait past 250ms TTL; server has now cancelled the plan',
         'await new Promise((r) => setTimeout(r, 320));',
-        "assert.throws(() => runIncident(inc), (err) => err?.code === 'ENTITLEMENT_INACTIVE');",
-        '// 3. Immediate follow-up call MUST also refuse (refusals are NEVER cached)',
-        "assert.throws(() => runClinicalTriage(clin), (err) => err?.code === 'ENTITLEMENT_INACTIVE');",
-        "console.log('RECHECK_CANCEL_REFUSED_OK');",
+        '// 3. Walk EVERY exported function (including runIncident, runClinicalTriage, decideAndPlanVoI, solveCredal, simplexLP)',
+        '//    and assert each refuses with ENTITLEMENT_INACTIVE (kills V05..V09 and proves refusals are never cached)',
+        'const sampleArgs = {',
+        '  runIncident: [inc],',
+        '  runClinicalTriage: [clin],',
+        '  decideAndPlanVoI: [voiIn],',
+        '  solveCredal: [credalIn],',
+        '  simplexLP: [lpIn],',
+        '};',
+        "const priority = ['runIncident', 'runClinicalTriage', 'decideAndPlanVoI', 'solveCredal', 'simplexLP'];",
+        "const allFns = Object.entries(prism).filter(([, v]) => typeof v === 'function');",
+        'assert.ok(allFns.length >= 25, `Expected all gated exported functions, got ${allFns.length}`);',
+        'const orderedFns = [',
+        '  ...priority.map((k) => [k, prism[k]]),',
+        `  ...(${JSON.stringify(edition === 'public')} ? allFns.filter(([k]) => !priority.includes(k)) : []),`,
+        '];',
+        'for (const [name, fn] of orderedFns) {',
+        '  assert.throws(',
+        '    () => fn(...(sampleArgs[name] ?? [])),',
+        "    (err) => err?.code === 'ENTITLEMENT_INACTIVE',",
+        '    `Exported function ${name} must throw ENTITLEMENT_INACTIVE after plan cancel + TTL expiry`,',
+        '  );',
+        '}',
+        "console.log(JSON.stringify({ ok: true, checkedFunctions: orderedFns.length }));",
       ].join('\n'), 'utf8');
 
       const childHome = join(work, `home-${edition}`);
       await mkdir(childHome, { recursive: true });
-      const res = await runAsync(process.execPath, [runnerScript], {
-        cwd: appDir,
-        env: {
-          HOME: childHome,
-          PATH: process.env.PATH,
-          OMNIS_BILLING_TOKEN: 'live-recheck-tok',
-          OMNIS_BILLING_URL: evilHttpsUrl,
-          PRISM_EDITION: 'personal',
-          OMNIS_EDITION: 'personal',
-          NODE_EXTRA_CA_CERTS: certPath,
-        },
-      });
+      const childEnv = {
+        HOME: childHome,
+        PATH: process.env.PATH,
+        OMNIS_BILLING_TOKEN: 'live-recheck-tok',
+        OMNIS_BILLING_URL: evilHttpsUrl,
+        PRISM_EDITION: 'personal',
+        OMNIS_EDITION: 'personal',
+        NODE_EXTRA_CA_CERTS: certPath,
+      };
+      const res = await runAsync(process.execPath, [runnerScript], { cwd: appDir, env: childEnv });
       assert.equal(res.status, 0, `${edition} recheck test failed:\nSTDOUT:${res.stdout}\nSTDERR:${res.stderr}`);
-      assert.equal(res.stdout.trim(), 'RECHECK_CANCEL_REFUSED_OK');
-      assert.equal(callNum, 3, `${edition} expected 3 entitlement calls (import + 2 post-cancel calls), got ${callNum}`);
+      const summary = JSON.parse(res.stdout.trim());
+      assert.equal(summary.ok, true);
+      assert.equal(
+        callNum,
+        1 + summary.checkedFunctions,
+        `${edition} expected ${1 + summary.checkedFunctions} entitlement calls (import + every gated export), got ${callNum}`,
+      );
       assert.equal(evilHits, 0, `${edition} recheck must NEVER contact runtime OMNIS_BILLING_URL`);
+
+      // 3. V10: Clock rollback (now < _lastVerifiedAtMs) MUST trigger re-check even when now - last < TTL
+      callNum = 0;
+      planActive = true;
+      const rollbackScript = join(appDir, 'run-rollback.mjs');
+      await writeFile(rollbackScript, [
+        "import assert from 'node:assert/strict';",
+        "import { runIncident } from '@omnis/prism-v5';",
+        `const inc = ${JSON.stringify(incidentFixture())};`,
+        "assert.equal(runIncident(inc).status, 'PROVED_OPTIMAL_ACTION');",
+        'const origNow = Date.now;',
+        'Date.now = () => origNow() - 60_000;',
+        'try {',
+        "  assert.throws(() => runIncident(inc), (err) => err?.code === 'ENTITLEMENT_INACTIVE');",
+        '} finally {',
+        '  Date.now = origNow;',
+        '}',
+        "console.log('CLOCK_ROLLBACK_REFUSED_OK');",
+      ].join('\n'), 'utf8');
+      const rbRes = await runAsync(process.execPath, [rollbackScript], { cwd: appDir, env: childEnv });
+      assert.equal(rbRes.status, 0, `${edition} clock-rollback test failed:\nSTDOUT:${rbRes.stdout}\nSTDERR:${rbRes.stderr}`);
+      assert.equal(rbRes.stdout.trim(), 'CLOCK_ROLLBACK_REFUSED_OK');
+      assert.equal(callNum, 2, `${edition} clock rollback must force a second entitlement check`);
+      assert.equal(evilHits, 0);
+
+      // 4. V14: Unparseable / crashing re-check subprocess MUST fail closed (ENTITLEMENT_UNREACHABLE, never fail open)
+      callNum = 0;
+      planActive = true;
+      const corruptScript = join(appDir, 'run-corrupt-recheck.mjs');
+      const installedRecheckPath = join(appDir, 'node_modules/@omnis/prism-v5/src/recheck-entitlement.mjs');
+      const origRecheckSource = await readFile(installedRecheckPath, 'utf8');
+      await writeFile(corruptScript, [
+        "import assert from 'node:assert/strict';",
+        "import { writeFileSync } from 'node:fs';",
+        "import { runIncident } from '@omnis/prism-v5';",
+        `const inc = ${JSON.stringify(incidentFixture())};`,
+        "assert.equal(runIncident(inc).status, 'PROVED_OPTIMAL_ACTION');",
+        `writeFileSync(${JSON.stringify(installedRecheckPath)}, "process.stdout.write('NOT-JSON-GARBAGE'); process.exit(1);\\n", 'utf8');`,
+        'await new Promise((r) => setTimeout(r, 320));',
+        "assert.throws(() => runIncident(inc), (err) => err?.code === 'ENTITLEMENT_UNREACHABLE');",
+        "console.log('CORRUPT_RECHECK_FAIL_CLOSED_OK');",
+      ].join('\n'), 'utf8');
+      try {
+        const corruptRes = await runAsync(process.execPath, [corruptScript], { cwd: appDir, env: childEnv });
+        assert.equal(
+          corruptRes.status,
+          0,
+          `${edition} unparseable re-check test failed:\nSTDOUT:${corruptRes.stdout}\nSTDERR:${corruptRes.stderr}`,
+        );
+        assert.equal(corruptRes.stdout.trim(), 'CORRUPT_RECHECK_FAIL_CLOSED_OK');
+      } finally {
+        await writeFile(installedRecheckPath, origRecheckSource, 'utf8');
+      }
     }
   } finally {
     await new Promise((r) => billingServer.close(r));
