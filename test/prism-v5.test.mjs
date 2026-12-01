@@ -408,6 +408,17 @@ test('clinical refuses missing accuracy and unlicensed or mismatched contexts', 
   assert.equal(runClinicalTriage(input).code, 'MISSING_SENSITIVITY_SPECIFICITY');
   input.triage.candidateTest.specificity = '1/10';
   assert.equal(runClinicalTriage(input).code, 'NON_DIAGNOSTIC_TEST');
+  // P06: lower bounds sum <= 1 while upper bounds sum > 1 must refuse as UNPROVED_DIAGNOSTIC_TEST
+  input.triage.candidateTest.sensitivity = ['2/5', '9/10'];
+  input.triage.candidateTest.specificity = ['1/2', '9/10'];
+  assert.equal(runClinicalTriage(input).status, 'REFUSED');
+  assert.equal(runClinicalTriage(input).code, 'UNPROVED_DIAGNOSTIC_TEST');
+  // P16: reversed interval [hi, lo] must refuse with canonical INVALID_INTERVAL code (not LP_INFEASIBLE)
+  input.triage.candidateTest.sensitivity = ['9/10', '1/2'];
+  input.triage.candidateTest.specificity = '9/10';
+  assert.equal(runClinicalTriage(input).status, 'REFUSED');
+  assert.equal(runClinicalTriage(input).code, 'INVALID_INTERVAL');
+  input.triage.candidateTest.sensitivity = '9/10';
   input.triage.candidateTest.specificity = '9/10';
   input.observedTests = [lrFixture('one', 'POS', 2), lrFixture('two', 'POS', 3), lrFixture('three', 'NEG', '1/2')];
   input.condIndepLicenses = [['one', 'two'], ['one', 'three'], ['two', 'three']].map((testIds) => ({

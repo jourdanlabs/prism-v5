@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { readFile } from 'node:fs/promises';
 import { EDITION, EDITION_LABEL, PRODUCT_VERSION } from '../src/edition.js';
+import { verifyEntitlement } from '../src/entitlement.js';
 import { canonicalJson, createReceipt, verifyReceipt } from '../src/core/receipt.js';
 import { runIncident } from '../src/packs/incident.js';
 import { runClinicalTriage } from '../src/packs/clinical-bayes.js';
@@ -33,8 +34,25 @@ async function readOptions(args, allowed) {
   return values;
 }
 
+async function enforceEntitlementOrThrow() {
+  const requireEntitlement = process.env.OMNIS_REQUIRE_ENTITLEMENT === '1';
+  const check = await verifyEntitlement({
+    edition: EDITION,
+    billingUrl: process.env.OMNIS_BILLING_URL ?? '',
+    billingToken: process.env.OMNIS_BILLING_TOKEN ?? '',
+    requireEntitlement,
+  });
+  if (!check.ok) {
+    console.log(canonicalJson({ status: 'REFUSED', code: check.code, message: check.message }));
+    process.exitCode = 1;
+    return false;
+  }
+  return true;
+}
+
 async function main([command, ...args]) {
   if (['incident', 'clinical'].includes(command)) {
+    if (!(await enforceEntitlementOrThrow())) return;
     const [path, ...flags] = args;
     if (!path) throw new Error(usage);
     const options = await readOptions(flags, ['--sign-key']);
@@ -50,6 +68,7 @@ async function main([command, ...args]) {
     console.log(canonicalJson(result));
     if (!result.verified) process.exitCode = 1;
   } else if (command === 'mcp') {
+    if (!(await enforceEntitlementOrThrow())) return;
     const options = await readOptions(args, ['--sign-key', '--pinned-key']);
     await serveMcp({ signingKey: options.get('--sign-key'), pinnedPublicKey: options.get('--pinned-key') });
   } else if (command === 'bench' && args.length === 0) {

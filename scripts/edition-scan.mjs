@@ -24,6 +24,21 @@ export const FORBIDDEN_PATTERNS = Object.freeze([
   { name: 'TAMS', regex: /\bTAMS\b/ },
   { name: 'PINLINE', regex: /\bPINLINE\b/ },
   { name: 'Core-Mark', regex: /Core-?Mark/i },
+  { name: 'Caulifla', regex: /\bCaulifla\b/i },
+  { name: 'Toph', regex: /\bToph\b/i },
+  { name: 'caduceus', regex: /\bcaduceus\b/i },
+  { name: 'lelandsequel', regex: /lelandsequel/i },
+  { name: 'jourdanlabs', regex: /jourdanlabs/i },
+  { name: 'Leland', regex: /\bLeland\b/i },
+  { name: 'Jourdan', regex: /\bJourdan\b/i },
+  { name: 'PannyWanny', regex: /PannyWanny/i },
+  { name: 'OMNIS-Brain', regex: /OMNIS-Brain/i },
+  { name: 'omnis-desktop', regex: /omnis-desktop/i },
+  { name: 'KOS-MOS', regex: /KOS-MOS/i },
+  { name: 'Marron', regex: /\bMarron\b/i },
+  { name: 'Coltanius', regex: /Coltanius/i },
+  { name: 'Shabbat', regex: /\bShabbat\b/i },
+  { name: 'Chief of staff', regex: /Chief of staff/i },
 ]);
 
 const SKIP_DIRS = new Set(['.git', 'node_modules', 'dist']);
