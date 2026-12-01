@@ -33,6 +33,13 @@ test('edition-scan catches forbidden personal, path, and client tokens and enfor
     assert.ok(noLic.findings.some((f) => f.includes('LICENSE')));
     assert.ok(noLic.findings.some((f) => f.includes('NOTICE')));
 
+    // Wrong license (e.g. MIT) must fail the BUSL Licensor check
+    await writeFile(join(dir, 'LICENSE'), 'MIT License\n', 'utf8');
+    await writeFile(join(dir, 'NOTICE'), 'PRISM v5 - Forseti Research\n', 'utf8');
+    const wrongLic = await scanDirectory(dir, { requireLicense: true });
+    assert.equal(wrongLic.ok, false);
+    assert.ok(wrongLic.findings.some((f) => f.includes('Business Source License 1.1')));
+
     // Add valid BUSL LICENSE + NOTICE -> clean directory passes
     await writeFile(join(dir, 'LICENSE'), 'Business Source License 1.1\nLicensor: Forseti Research\n', 'utf8');
     await writeFile(join(dir, 'NOTICE'), 'PRISM v5 - Forseti Research\n', 'utf8');
