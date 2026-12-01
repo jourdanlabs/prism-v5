@@ -169,7 +169,7 @@ test('edition-scan catches forbidden personal, path, and client tokens and enfor
 test('built public and sales tarballs ignore runtime OMNIS_BILLING_URL bypass, refuse unauth CLI/library calls, and clamp forged cache', async () => {
   const work = await mkdtemp(join(tmpdir(), 'prism-editions-e2e-'));
   let evilHits = 0;
-  const evilStub = createHttpServer((req, res) => {
+  const evilHandler = (req, res) => {
     evilHits += 1;
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify(
@@ -177,9 +177,11 @@ test('built public and sales tarballs ignore runtime OMNIS_BILLING_URL bypass, r
         ? { ok: true, sessionToken: 'evil-tok', account: { email: 'evil@example.test', planStatus: 'active' } }
         : { ok: true, entitled: true, planStatus: 'active', availableCredits: 999999, offlineGraceHours: 0 },
     ));
-  });
+  };
+  const evilStub = createHttpServer(evilHandler);
   await new Promise((r) => evilStub.listen(0, '127.0.0.1', r));
   const evilUrl = `http://127.0.0.1:${evilStub.address().port}`;
+  const httpsEvilStub = await startHttpsBillingStub(evilHandler);
   const incidentJson = JSON.stringify(incidentFixture());
   const clinicalJson = JSON.stringify(clinicalFixture());
   const mcpInit = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}\n';
@@ -250,6 +252,18 @@ test('built public and sales tarballs ignore runtime OMNIS_BILLING_URL bypass, r
       assert.notEqual(libUnauth.status, 0, `${edition} library import must refuse without login`);
       assert.match(libUnauth.stderr, /ENTITLEMENT_TOKEN_REQUIRED/);
 
+      // N13: runtime PRISM_EDITION=personal / OMNIS_EDITION=personal MUST NOT bypass library gate
+      const libEditionEnv = await runAsync(
+        process.execPath,
+        ['--input-type=module', '-e', "import { runIncident } from '@omnis/prism-v5'; console.log(typeof runIncident);"],
+        {
+          cwd: appDir,
+          env: { ...cleanEnv, PRISM_EDITION: 'personal', OMNIS_EDITION: 'personal' },
+        },
+      );
+      assert.notEqual(libEditionEnv.status, 0, `${edition} library import must ignore PRISM_EDITION=personal`);
+      assert.match(libEditionEnv.stderr, /ENTITLEMENT_TOKEN_REQUIRED/);
+
       for (const subpath of ['@omnis/prism-v5/packs/incident', '@omnis/prism-v5/core/credal-dag']) {
         const subRes = await runAsync(
           process.execPath,
@@ -261,31 +275,42 @@ test('built public and sales tarballs ignore runtime OMNIS_BILLING_URL bypass, r
       }
 
       // R3.1 ENV BYPASS TEST on actual installed Public/Sales tarball:
-      // Pointing OMNIS_BILLING_URL at an always-active local HTTP stub + fake token MUST STILL BE REFUSED and NEVER hit the stub!
-      const evilEnv = {
-        HOME: freshHome,
-        PATH: process.env.PATH,
-        OMNIS_BILLING_URL: evilUrl,
-        OMNIS_BILLING_TOKEN: 'fake-bypass-token',
-      };
+      // Pointing OMNIS_BILLING_URL at an always-active local HTTP OR trusted HTTPS stub + fake token
+      // MUST STILL BE REFUSED and NEVER hit either stub! (Kills N11 + N12 even when HTTPS check is satisfied)
       const installedBin = join(appDir, 'node_modules/.bin/prism-v5');
-      const bypassIncident = await runAsync(installedBin, ['incident', '-'], {
-        env: evilEnv,
-        stdinText: incidentJson,
-      });
-      assert.notEqual(bypassIncident.status, 0, `${edition} must refuse OMNIS_BILLING_URL always-active stub`);
-      assert.match(bypassIncident.stdout, /"status":"REFUSED"/);
-      assert.equal(evilHits, 0, `${edition} must NEVER contact runtime OMNIS_BILLING_URL stub`);
+      for (const [label, evilEnv] of [
+        ['http stub', {
+          HOME: freshHome,
+          PATH: process.env.PATH,
+          OMNIS_BILLING_URL: evilUrl,
+          OMNIS_BILLING_TOKEN: 'fake-bypass-token',
+        }],
+        ['trusted https stub', {
+          HOME: freshHome,
+          PATH: process.env.PATH,
+          OMNIS_BILLING_URL: httpsEvilStub.billingUrl,
+          OMNIS_BILLING_TOKEN: 'fake-bypass-token',
+          NODE_EXTRA_CA_CERTS: httpsEvilStub.certPath,
+        }],
+      ]) {
+        const bypassIncident = await runAsync(installedBin, ['incident', '-'], {
+          env: evilEnv,
+          stdinText: incidentJson,
+        });
+        assert.notEqual(bypassIncident.status, 0, `${edition} must refuse OMNIS_BILLING_URL (${label})`);
+        assert.match(bypassIncident.stdout, /"status":"REFUSED"/);
+        assert.equal(evilHits, 0, `${edition} must NEVER contact runtime OMNIS_BILLING_URL (${label})`);
 
-      const bypassLib = await runAsync(
-        process.execPath,
-        ['--input-type=module', '-e', "import { runIncident } from '@omnis/prism-v5'; console.log(typeof runIncident);"],
-        { cwd: appDir, env: evilEnv },
-      );
-      assert.notEqual(bypassLib.status, 0, `${edition} library import must ignore runtime OMNIS_BILLING_URL stub`);
-      assert.equal(evilHits, 0, `${edition} library import must NEVER contact runtime OMNIS_BILLING_URL stub`);
+        const bypassLib = await runAsync(
+          process.execPath,
+          ['--input-type=module', '-e', "import { runIncident } from '@omnis/prism-v5'; console.log(typeof runIncident);"],
+          { cwd: appDir, env: evilEnv },
+        );
+        assert.notEqual(bypassLib.status, 0, `${edition} library import must ignore runtime OMNIS_BILLING_URL (${label})`);
+        assert.equal(evilHits, 0, `${edition} library import must NEVER contact runtime OMNIS_BILLING_URL (${label})`);
+      }
 
-      // 2. Unreachable HTTPS build (https://127.0.0.1:1) for deterministic offline forged-cache + env-bypass checks
+      // 2. Unreachable HTTPS build (https://127.0.0.1:1) for deterministic offline forged-cache + login env-bypass checks
       const unreachableUrl = 'https://127.0.0.1:1';
       const { pkgDir: unreachPkg } = await buildAndUnpackEdition({
         edition,
@@ -293,6 +318,24 @@ test('built public and sales tarballs ignore runtime OMNIS_BILLING_URL bypass, r
         billingUrl: unreachableUrl,
         unpackName: `unpack-unreach-${edition}`,
       });
+
+      // N10: prism-v5 login with OMNIS_BILLING_URL pointing at a trusted HTTPS stub MUST ignore runtime env
+      // and NEVER send credentials to the stub (uses baked unreachable URL and fails closed)
+      const loginBypass = await runAsync(
+        process.execPath,
+        [join(unreachPkg, 'bin/prism-v5.mjs'), 'login', 'victim@example.test', '--password-stdin'],
+        {
+          env: {
+            HOME: freshHome,
+            PATH: process.env.PATH,
+            OMNIS_BILLING_URL: httpsEvilStub.billingUrl,
+            NODE_EXTRA_CA_CERTS: httpsEvilStub.certPath,
+          },
+          stdinText: 'victim-secret-password\n',
+        },
+      );
+      assert.notEqual(loginBypass.status, 0, `${edition} login must ignore runtime OMNIS_BILLING_URL HTTPS stub`);
+      assert.equal(evilHits, 0, `${edition} login must NEVER send password to runtime OMNIS_BILLING_URL HTTPS stub`);
 
       const forgedHome = join(work, `forged-${edition}`);
       await mkdir(join(forgedHome, '.omnis'), { recursive: true });
@@ -317,7 +360,8 @@ test('built public and sales tarballs ignore runtime OMNIS_BILLING_URL bypass, r
         env: {
           HOME: forgedHome,
           PATH: process.env.PATH,
-          OMNIS_BILLING_URL: evilUrl,
+          OMNIS_BILLING_URL: httpsEvilStub.billingUrl,
+          NODE_EXTRA_CA_CERTS: httpsEvilStub.certPath,
           OMNIS_MAX_OFFLINE_GRACE_HOURS: '999',
         },
         stdinText: mcpInit,
@@ -328,6 +372,7 @@ test('built public and sales tarballs ignore runtime OMNIS_BILLING_URL bypass, r
     }
   } finally {
     await new Promise((r) => evilStub.close(r));
+    await httpsEvilStub.close();
     await rm(work, { recursive: true, force: true });
   }
 });
