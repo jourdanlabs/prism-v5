@@ -94,7 +94,7 @@ async function readOptions(args, allowed) {
 async function enforceEntitlementOrThrow() {
   const check = await verifyEntitlement({
     edition: EDITION,
-    billingUrl: process.env.OMNIS_BILLING_URL || BILLING_URL,
+    billingUrl: BILLING_URL,
     billingToken: process.env.OMNIS_BILLING_TOKEN ?? '',
   });
   if (!check.ok) {
@@ -126,7 +126,7 @@ async function main([command, ...args]) {
     const res = await loginAndSaveSession({
       email,
       password,
-      billingUrl: (process.env.OMNIS_BILLING_URL ?? '').trim() || BILLING_URL,
+      billingUrl: BILLING_URL,
     });
     console.log(canonicalJson({
       ok: true,

@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
-import { createServer } from 'node:http';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createServer as createHttpsServer } from 'node:https';
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -14,10 +15,20 @@ import {
 import { toWire } from '../src/core/receipt.js';
 import { clinicalFixture, incidentFixture, incidentProbeFixture, lrFixture, probeFixture } from './fixtures.mjs';
 
+const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 const wire = (value) => toWire(value);
 const bounds = (result, id) => wire(result.posterior[id]);
 async function withMockEntitlement(fn) {
-  const server = createServer((req, res) => {
+  const work = await mkdtemp(join(tmpdir(), 'prism-mock-tls-'));
+  const keyPath = join(work, 'key.pem');
+  const certPath = join(work, 'cert.pem');
+  execFileSync('openssl', [
+    'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+    '-nodes', '-keyout', keyPath, '-out', certPath, '-days', '1',
+    '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1',
+  ], { stdio: 'pipe' });
+  const [key, cert] = await Promise.all([readFile(keyPath), readFile(certPath)]);
+  const server = createHttpsServer({ key, cert }, (req, res) => {
     if (req.url === '/api/entitlement' && req.headers.authorization === 'Bearer test-active-tok') {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ ok: true, entitled: true, planStatus: 'active', availableCredits: 15000, offlineGraceHours: 0 }));
@@ -28,17 +39,36 @@ async function withMockEntitlement(fn) {
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const { port } = server.address();
-  const billingUrl = `http://127.0.0.1:${port}`;
+  const billingUrl = `https://127.0.0.1:${port}`;
+  const stagePkg = join(work, 'pkg');
+  await mkdir(stagePkg, { recursive: true });
+  for (const rel of ['package.json', 'bin', 'src']) {
+    await cp(join(REPO_ROOT, rel), join(stagePkg, rel), { recursive: true });
+  }
+  await writeFile(join(stagePkg, 'src/edition.js'), [
+    "export const ALLOWED_EDITIONS = Object.freeze(['personal', 'public', 'sales']);",
+    "export const EDITION = 'public';",
+    "export const EDITION_LABEL = 'OMNIS PRISM v5 (Public)';",
+    "export const PRODUCT_VERSION = '5.0.0';",
+    `export const BILLING_URL = ${JSON.stringify(billingUrl)};`,
+    'export const MAX_OFFLINE_GRACE_HOURS = 0;',
+    '',
+  ].join('\n'), 'utf8');
   try {
-    await fn({ billingUrl, billingToken: 'test-active-tok' });
+    await fn({
+      binPath: join(stagePkg, 'bin/prism-v5.mjs'),
+      billingToken: 'test-active-tok',
+      extraCaCerts: certPath,
+    });
   } finally {
     await new Promise((r) => server.close(r));
+    await rm(work, { recursive: true, force: true });
   }
 }
-function run(args, input, extraEnv = {}) {
+function run(args, input, extraEnv = {}, binPath = 'bin/prism-v5.mjs') {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ['bin/prism-v5.mjs', ...args], {
-      cwd: fileURLToPath(new URL('..', import.meta.url)),
+    const child = spawn(process.execPath, [binPath, ...args], {
+      cwd: REPO_ROOT,
       env: { ...process.env, ...extraEnv },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -489,20 +519,20 @@ test('CLI issues a signed receipt from stdin and verifies it with an offline key
   const root = fileURLToPath(new URL('.', import.meta.url));
   const path = await mkdtemp(join(root, '.prism-v5-test-'));
   try {
-    await withMockEntitlement(async ({ billingUrl, billingToken }) => {
-      const env = { HOME: path, OMNIS_BILLING_URL: billingUrl, OMNIS_BILLING_TOKEN: billingToken };
+    await withMockEntitlement(async ({ binPath, billingToken, extraCaCerts }) => {
+      const env = { HOME: path, OMNIS_BILLING_TOKEN: billingToken, NODE_EXTRA_CA_CERTS: extraCaCerts };
       const { privateKey, publicKey } = generateKeyPairSync('ed25519');
       const secret = join(path, 'sign.pem');
       const pin = join(path, 'pin.pem');
       await writeFile(secret, privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
       await writeFile(pin, publicKey.export({ type: 'spki', format: 'pem' }));
-      const signed = await run(['clinical', '-', '--sign-key', secret], JSON.stringify(clinicalFixture()), env);
+      const signed = await run(['clinical', '-', '--sign-key', secret], JSON.stringify(clinicalFixture()), env, binPath);
       assert.equal(signed.status, 0, signed.stderr);
       assert.equal(JSON.parse(signed.stdout).result.optimalAction, 'TEST');
-      const verified = await run(['verify', '-', pin], signed.stdout, env);
+      const verified = await run(['verify', '-', pin], signed.stdout, env, binPath);
       assert.equal(verified.status, 0, verified.stderr);
       assert.equal(JSON.parse(verified.stdout).verified, true);
-      const tampered = await run(['verify', '-', pin], signed.stdout.replaceAll('synthetic-lab', 'Synthetic-lab'), env);
+      const tampered = await run(['verify', '-', pin], signed.stdout.replaceAll('synthetic-lab', 'Synthetic-lab'), env, binPath);
       assert.equal(tampered.status, 1);
       assert.equal(JSON.parse(tampered.stdout).code, 'RECEIPT_DIGEST_MISMATCH');
     });
@@ -515,7 +545,7 @@ test('real NDJSON stdio MCP exposes all five tools and returns exact framed outp
   const root = fileURLToPath(new URL('.', import.meta.url));
   const tmpHome = await mkdtemp(join(root, '.prism-v5-mcp-'));
   try {
-    await withMockEntitlement(async ({ billingUrl, billingToken }) => {
+    await withMockEntitlement(async ({ binPath, billingToken, extraCaCerts }) => {
       const { privateKey, publicKey } = generateKeyPairSync('ed25519');
       const receipt = createReceipt({ operation: 'test', input: {}, result: { margin: '7/13' } }, privateKey);
       const pin = publicKey.export({ type: 'spki', format: 'pem' });
@@ -533,7 +563,8 @@ test('real NDJSON stdio MCP exposes all five tools and returns exact framed outp
       const proc = await run(
         ['mcp'],
         lines.map((line) => JSON.stringify(line)).join('\n') + '\n{malformed\n',
-        { HOME: tmpHome, OMNIS_BILLING_URL: billingUrl, OMNIS_BILLING_TOKEN: billingToken },
+        { HOME: tmpHome, OMNIS_BILLING_TOKEN: billingToken, NODE_EXTRA_CA_CERTS: extraCaCerts },
+        binPath,
       );
       assert.equal(proc.status, 0, proc.stderr);
       assert.equal(proc.stderr, '');

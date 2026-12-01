@@ -81,6 +81,9 @@ function parseArgs(argv) {
   if ((edition === 'public' || edition === 'sales') && !billingUrl) {
     throw new Error('Refused: public and sales builds require a non-empty billing URL.');
   }
+  if ((edition === 'public' || edition === 'sales') && !billingUrl.startsWith('https://')) {
+    throw new Error(`Refused: public and sales builds require an https:// billing URL (got "${billingUrl}").`);
+  }
   return { edition, outDir, billingUrl, maxOfflineGraceHours };
 }
 
@@ -112,6 +115,44 @@ async function main() {
       '',
     ].join('\n');
     await writeFile(join(stagePkg, 'src/edition.js'), editionJs, 'utf8');
+
+    // R3.1: In public and sales builds, close the unauthenticated library export side door:
+    // 1. Restrict package.json "exports" to "." only (no direct ./core/* or ./packs/* bypasses).
+    // 2. Enforce always-on S2 entitlement before src/index.js yields any exported functions.
+    if (edition === 'public' || edition === 'sales') {
+      const pkgJsonPath = join(stagePkg, 'package.json');
+      const pkgJson = JSON.parse(readFileSync(pkgJsonPath, 'utf8'));
+      pkgJson.exports = { '.': './src/index.js' };
+      await writeFile(pkgJsonPath, JSON.stringify(pkgJson, null, 2) + '\n', 'utf8');
+
+      const gatedIndexJs = [
+        "import { BILLING_URL, EDITION } from './edition.js';",
+        "import { verifyEntitlement } from './entitlement.js';",
+        '',
+        'const entitlement = await verifyEntitlement({',
+        '  edition: EDITION,',
+        '  billingUrl: BILLING_URL,',
+        "  billingToken: process.env.OMNIS_BILLING_TOKEN ?? '',",
+        '});',
+        'if (!entitlement.ok) {',
+        '  const err = new Error(`${entitlement.code}: ${entitlement.message}`);',
+        '  err.code = entitlement.code;',
+        '  throw err;',
+        '}',
+        '',
+        "export { EDITION, EDITION_LABEL, PRODUCT_VERSION, ALLOWED_EDITIONS } from './edition.js';",
+        "export * from './core/rational.js';",
+        "export { simplexLP } from './core/simplex-lp.js';",
+        "export { buildCredal, describeBelief, frechet, posteriorBounds, solveCredal, validateDag } from './core/credal-dag.js';",
+        "export { decideDominance } from './core/dominance.js';",
+        "export { decideAndPlanVoI, planVoI } from './core/voi.js';",
+        "export { canonicalJson, createReceipt, verifyReceipt } from './core/receipt.js';",
+        "export { runIncident, INCIDENT_PROBES } from './packs/incident.js';",
+        "export { runClinicalTriage } from './packs/clinical-bayes.js';",
+        '',
+      ].join('\n');
+      await writeFile(join(stagePkg, 'src/index.js'), gatedIndexJs, 'utf8');
+    }
 
     const packedName = execFileSync('npm', ['pack', '--silent'], {
       cwd: stagePkg,

@@ -1,18 +1,77 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { createServer } from 'node:http';
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { createServer as createHttpServer } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { scanDirectory } from '../scripts/edition-scan.mjs';
-import { verifyEntitlement } from '../src/entitlement.js';
+import { loginAndSaveSession, verifyEntitlement } from '../src/entitlement.js';
+import { clinicalFixture, incidentFixture } from './fixtures.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
-test('build-edition refuses unknown or missing edition names', () => {
+function runAsync(cmd, args, { env, cwd, stdinText = null } = {}) {
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(cmd, args, {
+      cwd,
+      env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (c) => { stdout += c; });
+    child.stderr.on('data', (c) => { stderr += c; });
+    child.on('error', reject);
+    child.on('close', (status) => resolvePromise({ status, stdout, stderr }));
+    if (stdinText !== null) child.stdin.write(stdinText);
+    child.stdin.end();
+  });
+}
+
+async function startHttpsBillingStub(handler) {
+  const certDir = await mkdtemp(join(tmpdir(), 'prism-https-stub-'));
+  const keyPath = join(certDir, 'key.pem');
+  const certPath = join(certDir, 'cert.pem');
+  execFileSync('openssl', [
+    'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+    '-nodes', '-keyout', keyPath, '-out', certPath, '-days', '1',
+    '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1',
+  ], { stdio: 'pipe' });
+  const [key, cert] = await Promise.all([readFile(keyPath), readFile(certPath)]);
+  const server = createHttpsServer({ key, cert }, handler);
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  return {
+    billingUrl: `https://127.0.0.1:${port}`,
+    certPath,
+    server,
+    async close() {
+      await new Promise((r) => server.close(r));
+      await rm(certDir, { recursive: true, force: true });
+    },
+  };
+}
+
+async function buildAndUnpackEdition({ edition, outDir, billingUrl = null, billingUrlFile = null, unpackName = null }) {
+  const args = [join(ROOT, 'scripts/build-edition.mjs'), '--edition', edition, '--out-dir', outDir];
+  if (billingUrl !== null) args.push('--billing-url', billingUrl);
+  if (billingUrlFile !== null) args.push('--billing-url-file', billingUrlFile);
+  const res = await runAsync(process.execPath, args, {
+    env: { HOME: outDir, PATH: process.env.PATH },
+  });
+  assert.equal(res.status, 0, `build-edition failed: ${res.stderr}`);
+  const tgz = join(outDir, `omnis-prism-v5-5.0.0-${edition}.tgz`);
+  const unpackDir = join(outDir, unpackName ?? `unpack-${edition}`);
+  await mkdir(unpackDir, { recursive: true });
+  execFileSync('tar', ['-xzf', tgz, '-C', unpackDir]);
+  return { tgz, pkgDir: join(unpackDir, 'package') };
+}
+
+test('build-edition refuses unknown/missing editions, empty billing URL, and non-https billing URL in public/sales', () => {
   const bogus = spawnSync(process.execPath, [join(ROOT, 'scripts/build-edition.mjs'), '--edition', 'bogus'], {
     encoding: 'utf8',
   });
@@ -24,6 +83,34 @@ test('build-edition refuses unknown or missing edition names', () => {
   });
   assert.notEqual(missing.status, 0);
   assert.match(missing.stderr, /Refused: invalid edition/i);
+
+  // R28: public and sales MUST refuse empty billing URL
+  for (const edition of ['public', 'sales']) {
+    const emptyUrl = spawnSync(
+      process.execPath,
+      [join(ROOT, 'scripts/build-edition.mjs'), '--edition', edition, '--billing-url', ''],
+      { encoding: 'utf8' },
+    );
+    assert.notEqual(emptyUrl.status, 0, `${edition} must refuse empty billing URL`);
+    assert.match(emptyUrl.stderr, /require a non-empty billing URL/i);
+
+    const blankUrl = spawnSync(
+      process.execPath,
+      [join(ROOT, 'scripts/build-edition.mjs'), '--edition', edition, '--billing-url', '   '],
+      { encoding: 'utf8' },
+    );
+    assert.notEqual(blankUrl.status, 0, `${edition} must refuse blank billing URL`);
+    assert.match(blankUrl.stderr, /require a non-empty billing URL/i);
+
+    // R3.1: public and sales MUST enforce https:// at build time
+    const httpUrl = spawnSync(
+      process.execPath,
+      [join(ROOT, 'scripts/build-edition.mjs'), '--edition', edition, '--billing-url', 'http://127.0.0.1:9999'],
+      { encoding: 'utf8' },
+    );
+    assert.notEqual(httpUrl.status, 0, `${edition} must refuse http:// billing URL`);
+    assert.match(httpUrl.stderr, /require an https:\/\/ billing URL/i);
+  }
 });
 
 test('edition-scan catches forbidden personal, path, and client tokens and enforces BUSL LICENSE/NOTICE', async () => {
@@ -79,75 +166,168 @@ test('edition-scan catches forbidden personal, path, and client tokens and enfor
   }
 });
 
-test('built public and sales tarballs stamp build-time edition and ignore runtime env overrides', async () => {
+test('built public and sales tarballs ignore runtime OMNIS_BILLING_URL bypass, refuse unauth CLI/library calls, and clamp forged cache', async () => {
   const work = await mkdtemp(join(tmpdir(), 'prism-editions-e2e-'));
+  let evilHits = 0;
+  const evilStub = createHttpServer((req, res) => {
+    evilHits += 1;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(
+      req.url === '/api/accounts/login'
+        ? { ok: true, sessionToken: 'evil-tok', account: { email: 'evil@example.test', planStatus: 'active' } }
+        : { ok: true, entitled: true, planStatus: 'active', availableCredits: 999999, offlineGraceHours: 0 },
+    ));
+  });
+  await new Promise((r) => evilStub.listen(0, '127.0.0.1', r));
+  const evilUrl = `http://127.0.0.1:${evilStub.address().port}`;
+  const incidentJson = JSON.stringify(incidentFixture());
+  const clinicalJson = JSON.stringify(clinicalFixture());
+  const mcpInit = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}\n';
+
   try {
     for (const edition of ['public', 'sales']) {
-      execFileSync(process.execPath, [
-        join(ROOT, 'scripts/build-edition.mjs'),
-        '--edition',
+      // 1. Default shipped build (https://omnis-billing.fly.dev baked in)
+      const { tgz, pkgDir } = await buildAndUnpackEdition({
         edition,
-        '--out-dir',
-        work,
-      ], { encoding: 'utf8' });
+        outDir: join(work, `dist-default-${edition}`),
+        unpackName: `unpack-default-${edition}`,
+      });
 
-      const tgz = join(work, `omnis-prism-v5-5.0.0-${edition}.tgz`);
-      const unpack = join(work, `unpack-${edition}`);
-      await mkdir(unpack, { recursive: true });
-      execFileSync('tar', ['-xzf', tgz, '-C', unpack]);
-
-      const pkgDir = join(unpack, 'package');
       const scan = await scanDirectory(pkgDir, { requireLicense: true });
       assert.equal(scan.ok, true, `Scan findings for ${edition}: ${scan.findings.join('; ')}`);
 
-      // Runtime PRISM_EDITION=personal MUST NOT alter baked build-time edition or baked billingUrl
-      const out = execFileSync(process.execPath, [join(pkgDir, 'bin/prism-v5.mjs'), '--edition'], {
-        encoding: 'utf8',
-        env: { HOME: work, PATH: process.env.PATH, PRISM_EDITION: 'personal' },
+      // R26 + P21: runtime PRISM_EDITION and OMNIS_BILLING_URL MUST NOT alter baked manifest
+      const edRes = await runAsync(process.execPath, [join(pkgDir, 'bin/prism-v5.mjs'), '--edition'], {
+        env: { HOME: work, PATH: process.env.PATH, PRISM_EDITION: 'personal', OMNIS_BILLING_URL: evilUrl },
       });
-      const parsed = JSON.parse(out);
+      assert.equal(edRes.status, 0, edRes.stderr);
+      const parsed = JSON.parse(edRes.stdout);
       assert.equal(parsed.edition, edition);
       assert.equal(parsed.billingUrl, 'https://omnis-billing.fly.dev');
       assert.equal(parsed.maxOfflineGraceHours, 0);
 
-      // Always-on S2 proof: with empty env (no token, no OMNIS_BILLING_URL) Public/Sales MUST refuse mcp
-      const unauth = spawnSync(process.execPath, [join(pkgDir, 'bin/prism-v5.mjs'), 'mcp'], {
-        encoding: 'utf8',
-        env: { HOME: work, PATH: process.env.PATH },
-        input: '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}\n',
-      });
-      assert.notEqual(unauth.status, 0, `${edition} must refuse mcp without login`);
-      assert.match(unauth.stdout, /ENTITLEMENT_TOKEN_REQUIRED/);
+      // R25 + E06 + R18 + R19: with empty env (no login), Public/Sales MUST refuse mcp, incident, AND clinical
+      const freshHome = join(work, `fresh-${edition}`);
+      await mkdir(freshHome, { recursive: true });
+      const cleanEnv = { HOME: freshHome, PATH: process.env.PATH };
 
-      // Self-forged offline-grace cache MUST NOT bypass default build-time cap (0h)
+      const unauthMcp = await runAsync(process.execPath, [join(pkgDir, 'bin/prism-v5.mjs'), 'mcp'], {
+        env: cleanEnv,
+        stdinText: mcpInit,
+      });
+      assert.notEqual(unauthMcp.status, 0, `${edition} must refuse mcp without login`);
+      assert.match(unauthMcp.stdout, /ENTITLEMENT_TOKEN_REQUIRED/);
+
+      const unauthIncident = await runAsync(process.execPath, [join(pkgDir, 'bin/prism-v5.mjs'), 'incident', '-'], {
+        env: cleanEnv,
+        stdinText: incidentJson,
+      });
+      assert.notEqual(unauthIncident.status, 0, `${edition} must refuse incident without login`);
+      assert.match(unauthIncident.stdout, /ENTITLEMENT_TOKEN_REQUIRED/);
+
+      const unauthClinical = await runAsync(process.execPath, [join(pkgDir, 'bin/prism-v5.mjs'), 'clinical', '-'], {
+        env: cleanEnv,
+        stdinText: clinicalJson,
+      });
+      assert.notEqual(unauthClinical.status, 0, `${edition} must refuse clinical without login`);
+      assert.match(unauthClinical.stdout, /ENTITLEMENT_TOKEN_REQUIRED/);
+
+      // R3.1: Install the actual tarball and prove library exports refuse without login + subpaths are blocked
+      const appDir = join(work, `app-${edition}`);
+      await mkdir(appDir, { recursive: true });
+      await writeFile(join(appDir, 'package.json'), JSON.stringify({ name: 'consumer', type: 'module', private: true }), 'utf8');
+      const installRes = await runAsync('npm', ['install', '--no-audit', '--no-fund', tgz], {
+        cwd: appDir,
+        env: { HOME: freshHome, PATH: process.env.PATH },
+      });
+      assert.equal(installRes.status, 0, installRes.stderr);
+
+      const libUnauth = await runAsync(
+        process.execPath,
+        ['--input-type=module', '-e', "import { runIncident } from '@omnis/prism-v5'; console.log(typeof runIncident);"],
+        { cwd: appDir, env: cleanEnv },
+      );
+      assert.notEqual(libUnauth.status, 0, `${edition} library import must refuse without login`);
+      assert.match(libUnauth.stderr, /ENTITLEMENT_TOKEN_REQUIRED/);
+
+      for (const subpath of ['@omnis/prism-v5/packs/incident', '@omnis/prism-v5/core/credal-dag']) {
+        const subRes = await runAsync(
+          process.execPath,
+          ['--input-type=module', '-e', `import * as m from ${JSON.stringify(subpath)}; console.log(Object.keys(m));`],
+          { cwd: appDir, env: cleanEnv },
+        );
+        assert.notEqual(subRes.status, 0, `${edition} subpath ${subpath} must not be exported`);
+        assert.match(subRes.stderr, /ERR_PACKAGE_PATH_NOT_EXPORTED/);
+      }
+
+      // R3.1 ENV BYPASS TEST on actual installed Public/Sales tarball:
+      // Pointing OMNIS_BILLING_URL at an always-active local HTTP stub + fake token MUST STILL BE REFUSED and NEVER hit the stub!
+      const evilEnv = {
+        HOME: freshHome,
+        PATH: process.env.PATH,
+        OMNIS_BILLING_URL: evilUrl,
+        OMNIS_BILLING_TOKEN: 'fake-bypass-token',
+      };
+      const installedBin = join(appDir, 'node_modules/.bin/prism-v5');
+      const bypassIncident = await runAsync(installedBin, ['incident', '-'], {
+        env: evilEnv,
+        stdinText: incidentJson,
+      });
+      assert.notEqual(bypassIncident.status, 0, `${edition} must refuse OMNIS_BILLING_URL always-active stub`);
+      assert.match(bypassIncident.stdout, /"status":"REFUSED"/);
+      assert.equal(evilHits, 0, `${edition} must NEVER contact runtime OMNIS_BILLING_URL stub`);
+
+      const bypassLib = await runAsync(
+        process.execPath,
+        ['--input-type=module', '-e', "import { runIncident } from '@omnis/prism-v5'; console.log(typeof runIncident);"],
+        { cwd: appDir, env: evilEnv },
+      );
+      assert.notEqual(bypassLib.status, 0, `${edition} library import must ignore runtime OMNIS_BILLING_URL stub`);
+      assert.equal(evilHits, 0, `${edition} library import must NEVER contact runtime OMNIS_BILLING_URL stub`);
+
+      // 2. Unreachable HTTPS build (https://127.0.0.1:1) for deterministic offline forged-cache + env-bypass checks
+      const unreachableUrl = 'https://127.0.0.1:1';
+      const { pkgDir: unreachPkg } = await buildAndUnpackEdition({
+        edition,
+        outDir: join(work, `dist-unreach-${edition}`),
+        billingUrl: unreachableUrl,
+        unpackName: `unpack-unreach-${edition}`,
+      });
+
       const forgedHome = join(work, `forged-${edition}`);
       await mkdir(join(forgedHome, '.omnis'), { recursive: true });
       const forgedToken = 'forged-user-token';
-      const forgedUrl = 'http://127.0.0.1:1';
       await writeFile(
         join(forgedHome, '.omnis', 'session.json'),
-        JSON.stringify({ billingUrl: forgedUrl, email: 'forged@example.test', sessionToken: forgedToken }),
+        JSON.stringify({ billingUrl: unreachableUrl, email: 'forged@example.test', sessionToken: forgedToken }),
         'utf8',
       );
       await writeFile(
         join(forgedHome, '.omnis', 'entitlement-cache.json'),
         JSON.stringify({
-          billingUrl: forgedUrl,
+          billingUrl: unreachableUrl,
           tokenHash: createHash('sha256').update(forgedToken).digest('hex'),
           verifiedAtMs: Date.now(),
           offlineGraceHours: 999999,
         }),
         'utf8',
       );
-      const forged = spawnSync(process.execPath, [join(pkgDir, 'bin/prism-v5.mjs'), 'mcp'], {
-        encoding: 'utf8',
-        env: { HOME: forgedHome, PATH: process.env.PATH, OMNIS_BILLING_URL: forgedUrl },
-        input: '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}\n',
+      // Forged 999999h cache + runtime OMNIS_MAX_OFFLINE_GRACE_HOURS=999 + runtime OMNIS_BILLING_URL=evilUrl MUST STILL REFUSE
+      const forged = await runAsync(process.execPath, [join(unreachPkg, 'bin/prism-v5.mjs'), 'mcp'], {
+        env: {
+          HOME: forgedHome,
+          PATH: process.env.PATH,
+          OMNIS_BILLING_URL: evilUrl,
+          OMNIS_MAX_OFFLINE_GRACE_HOURS: '999',
+        },
+        stdinText: mcpInit,
       });
       assert.notEqual(forged.status, 0, `${edition} must refuse forged offline-grace cache when cap is 0`);
       assert.match(forged.stdout, /ENTITLEMENT_UNREACHABLE/);
+      assert.equal(evilHits, 0, `${edition} forged-cache run must NEVER contact runtime OMNIS_BILLING_URL stub`);
     }
   } finally {
+    await new Promise((r) => evilStub.close(r));
     await rm(work, { recursive: true, force: true });
   }
 });
@@ -155,29 +335,21 @@ test('built public and sales tarballs stamp build-time edition and ignore runtim
 test('build-edition reads BILLING_URL.txt for public/sales and stamps empty billingUrl for personal', async () => {
   const work = await mkdtemp(join(tmpdir(), 'prism-billing-file-'));
   try {
+    // R29: use a distinct URL from DEFAULT_BILLING_URL so ignoring BILLING_URL.txt fails the test
     const urlFile = join(work, 'BILLING_URL.txt');
-    await writeFile(urlFile, 'https://omnis-billing.fly.dev/\n', 'utf8');
+    await writeFile(urlFile, 'https://billing-from-file.example.test/\n', 'utf8');
 
     for (const [edition, expectedUrl] of [
-      ['public', 'https://omnis-billing.fly.dev'],
-      ['sales', 'https://omnis-billing.fly.dev'],
+      ['public', 'https://billing-from-file.example.test'],
+      ['sales', 'https://billing-from-file.example.test'],
       ['personal', ''],
     ]) {
-      execFileSync(process.execPath, [
-        join(ROOT, 'scripts/build-edition.mjs'),
-        '--edition',
+      const { pkgDir } = await buildAndUnpackEdition({
         edition,
-        '--billing-url-file',
-        urlFile,
-        '--out-dir',
-        work,
-      ], { encoding: 'utf8', env: { HOME: work, PATH: process.env.PATH } });
-
-      const tgz = join(work, `omnis-prism-v5-5.0.0-${edition}.tgz`);
-      const unpack = join(work, `unpack-${edition}`);
-      await mkdir(unpack, { recursive: true });
-      execFileSync('tar', ['-xzf', tgz, '-C', unpack]);
-      const pkgDir = join(unpack, 'package');
+        outDir: work,
+        billingUrlFile: urlFile,
+        unpackName: `unpack-${edition}`,
+      });
       const out = execFileSync(process.execPath, [join(pkgDir, 'bin/prism-v5.mjs'), '--edition'], {
         encoding: 'utf8',
         env: { HOME: work, PATH: process.env.PATH },
@@ -192,10 +364,10 @@ test('build-edition reads BILLING_URL.txt for public/sales and stamps empty bill
   }
 });
 
-test('CLI login refuses password on argv and accepts password via stdin', async () => {
+test('CLI login refuses argv/flag passwords, hides password on real PTY and stdout, and enforces 0700 ~/.omnis + 0600 session.json', async () => {
   let loginCalls = 0;
   let lastPayload = null;
-  const server = createServer((req, res) => {
+  const stub = await startHttpsBillingStub((req, res) => {
     if (req.url === '/api/accounts/login' && req.method === 'POST') {
       loginCalls += 1;
       let raw = '';
@@ -207,58 +379,164 @@ test('CLI login refuses password on argv and accepts password via stdin', async 
           ok: true,
           account: { email: lastPayload.email, planStatus: 'active' },
           availableCredits: 15000,
-          sessionToken: 'stdin-tok-1',
+          sessionToken: 'https-login-tok-1',
         }));
       });
       return;
     }
-    res.writeHead(404).end();
+    if (req.url === '/api/entitlement' && req.headers.authorization === 'Bearer https-login-tok-1') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, entitled: true, planStatus: 'active', availableCredits: 15000, offlineGraceHours: 0 }));
+      return;
+    }
+    res.writeHead(401, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: false, error: 'Unauthorized' }));
   });
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  const billingUrl = `http://127.0.0.1:${server.address().port}`;
+
   const work = await mkdtemp(join(tmpdir(), 'prism-login-cli-'));
-
-  const runCli = (args, stdinText = null) => new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [join(ROOT, 'bin/prism-v5.mjs'), ...args], {
-      env: { HOME: work, PATH: process.env.PATH, OMNIS_BILLING_URL: billingUrl },
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    let stdout = '';
-    let stderr = '';
-    child.stdout.on('data', (c) => { stdout += c; });
-    child.stderr.on('data', (c) => { stderr += c; });
-    child.on('error', reject);
-    child.on('close', (status) => resolve({ status, stdout, stderr }));
-    if (stdinText !== null) child.stdin.write(stdinText);
-    child.stdin.end();
-  });
-
   try {
-    // Passing password as CLI argument MUST be refused before touching billing
-    const argvLeak = await runCli(['login', 'user@example.test', 'leaked-password']);
-    assert.notEqual(argvLeak.status, 0);
-    assert.match(argvLeak.stderr, /password must not be passed as a CLI argument/i);
+    const { tgz, pkgDir } = await buildAndUnpackEdition({
+      edition: 'public',
+      outDir: join(work, 'dist'),
+      billingUrl: stub.billingUrl,
+      unpackName: 'unpack',
+    });
+    const binPath = join(pkgDir, 'bin/prism-v5.mjs');
+
+    // R10 & R12: passing password as positional arg, --password flag, or --password=value MUST be refused before touching billing
+    for (const badArgs of [
+      ['login', 'user@example.test', 'leaked-password'],
+      ['login', 'user@example.test', '--password', 'leaked-password'],
+      ['login', 'user@example.test', '--password=leaked-password'],
+    ]) {
+      const res = await runAsync(process.execPath, [binPath, ...badArgs], {
+        env: { HOME: work, PATH: process.env.PATH, NODE_EXTRA_CA_CERTS: stub.certPath },
+      });
+      assert.notEqual(res.status, 0, `Expected refusal for args: ${badArgs.join(' ')}`);
+      assert.match(res.stderr, /password must not be passed as a CLI argument/i);
+    }
     assert.equal(loginCalls, 0);
 
-    // Passing password via stdin MUST succeed and save 0600 session file
-    const okStdin = await runCli(['login', 'user@example.test', '--password-stdin'], 'hidden-stdin-pass\n');
+    // R13, R16, R17 + 0700 ~/.omnis: pre-create overly wide 0755 ~/.omnis and 0644 session.json;
+    // login via --password-stdin MUST tighten them to 0700 / 0600 and NEVER print password on stdout/stderr
+    const stdinHome = join(work, 'home-stdin');
+    const stdinOmnisDir = join(stdinHome, '.omnis');
+    const stdinSessionPath = join(stdinOmnisDir, 'session.json');
+    await mkdir(stdinOmnisDir, { recursive: true, mode: 0o755 });
+    await chmod(stdinOmnisDir, 0o755);
+    await writeFile(stdinSessionPath, '{"stale":true}\n', { encoding: 'utf8', mode: 0o644 });
+    await chmod(stdinSessionPath, 0o644);
+    assert.equal((await stat(stdinOmnisDir)).mode & 0o777, 0o755);
+    assert.equal((await stat(stdinSessionPath)).mode & 0o777, 0o644);
+
+    const stdinSecret = 'hidden-stdin-pass-9876';
+    const okStdin = await runAsync(process.execPath, [binPath, 'login', 'user@example.test', '--password-stdin'], {
+      env: { HOME: stdinHome, PATH: process.env.PATH, NODE_EXTRA_CA_CERTS: stub.certPath },
+      stdinText: `${stdinSecret}\n`,
+    });
     assert.equal(okStdin.status, 0, okStdin.stderr);
     assert.equal(loginCalls, 1);
-    assert.deepEqual(lastPayload, { email: 'user@example.test', password: 'hidden-stdin-pass' });
-    const sessionPath = join(work, '.omnis', 'session.json');
-    const saved = JSON.parse(await readFile(sessionPath, 'utf8'));
-    assert.equal(saved.sessionToken, 'stdin-tok-1');
-    const mode = (await stat(sessionPath)).mode & 0o777;
-    assert.equal(mode, 0o600);
+    assert.deepEqual(lastPayload, { email: 'user@example.test', password: stdinSecret });
+    assert.ok(!okStdin.stdout.includes(stdinSecret), 'password must never appear on stdout');
+    assert.ok(!okStdin.stderr.includes(stdinSecret), 'password must never appear on stderr');
+    const saved = JSON.parse(await readFile(stdinSessionPath, 'utf8'));
+    assert.equal(saved.sessionToken, 'https-login-tok-1');
+    assert.equal((await stat(stdinOmnisDir)).mode & 0o777, 0o700, '~/.omnis must be tightened to 0700');
+    assert.equal((await stat(stdinSessionPath)).mode & 0o777, 0o600, 'session.json must be tightened to 0600');
+
+    // R13, R14, R15: real PTY login MUST NOT echo password on the TTY or print it on stdout
+    const ptyHome = join(work, 'home-pty');
+    await mkdir(ptyHome, { recursive: true });
+    const ptySecret = 'PtyHiddenSecret!2026';
+    const ptyHelper = [
+      'import json, os, pty, select, subprocess, sys, time',
+      'cmd = sys.argv[1:]',
+      "password = os.environ.pop('TEST_PTY_PASSWORD')",
+      'master, slave = pty.openpty()',
+      'proc = subprocess.Popen(cmd, stdin=slave, stdout=subprocess.PIPE, stderr=slave, close_fds=True)',
+      'os.close(slave)',
+      'pty_buf = bytearray()',
+      'sent = False',
+      'deadline = time.time() + 15',
+      'while time.time() < deadline:',
+      '    r, _, _ = select.select([master], [], [], 0.05)',
+      '    if r:',
+      '        try:',
+      '            chunk = os.read(master, 4096)',
+      '            if chunk:',
+      '                pty_buf.extend(chunk)',
+      '        except OSError:',
+      '            break',
+      "    if not sent and b'Password:' in pty_buf:",
+      '        time.sleep(0.05)',
+      "        os.write(master, (password + '\\n').encode('utf-8'))",
+      '        sent = True',
+      '    if proc.poll() is not None:',
+      '        while True:',
+      '            r2, _, _ = select.select([master], [], [], 0.05)',
+      '            if not r2:',
+      '                break',
+      '            try:',
+      '                chunk = os.read(master, 4096)',
+      '                if not chunk:',
+      '                    break',
+      '                pty_buf.extend(chunk)',
+      '            except OSError:',
+      '                break',
+      '        break',
+      'try:',
+      '    os.close(master)',
+      'except OSError:',
+      '    pass',
+      'stdout_bytes, _ = proc.communicate(timeout=5)',
+      "print(json.dumps({'status': proc.returncode, 'ptyOut': pty_buf.decode('utf-8', 'replace'), 'stdout': stdout_bytes.decode('utf-8', 'replace')}))",
+    ].join('\n');
+
+    const ptyRun = await runAsync('python3', ['-c', ptyHelper, process.execPath, binPath, 'login', 'pty@example.test'], {
+      env: {
+        HOME: ptyHome,
+        PATH: process.env.PATH,
+        NODE_EXTRA_CA_CERTS: stub.certPath,
+        TEST_PTY_PASSWORD: ptySecret,
+      },
+    });
+    assert.equal(ptyRun.status, 0, ptyRun.stderr);
+    const ptyResult = JSON.parse(ptyRun.stdout);
+    assert.equal(ptyResult.status, 0, `PTY login failed: ${ptyResult.ptyOut}`);
+    assert.equal(loginCalls, 2);
+    assert.deepEqual(lastPayload, { email: 'pty@example.test', password: ptySecret });
+    assert.ok(ptyResult.ptyOut.includes('Password:'), 'PTY login must prompt for password');
+    assert.ok(!ptyResult.ptyOut.includes(ptySecret), 'PTY login must not echo password');
+    assert.ok(!ptyResult.ptyOut.includes('PtyHidden'), 'PTY login must not echo partial password');
+    assert.ok(!ptyResult.stdout.includes(ptySecret), 'PTY login must not print password on stdout');
+    assert.equal((await stat(join(ptyHome, '.omnis'))).mode & 0o777, 0o700, 'new ~/.omnis must be created 0700');
+    assert.equal((await stat(join(ptyHome, '.omnis', 'session.json'))).mode & 0o777, 0o600, 'new session.json must be 0600');
+
+    // Authorized library import succeeds after real HTTPS login on the built Public tarball
+    const libApp = join(work, 'lib-app');
+    await mkdir(libApp, { recursive: true });
+    await writeFile(join(libApp, 'package.json'), JSON.stringify({ name: 'auth-consumer', type: 'module', private: true }), 'utf8');
+    const inst = await runAsync('npm', ['install', '--no-audit', '--no-fund', tgz], {
+      cwd: libApp,
+      env: { HOME: ptyHome, PATH: process.env.PATH },
+    });
+    assert.equal(inst.status, 0, inst.stderr);
+    const libOk = await runAsync(
+      process.execPath,
+      ['--input-type=module', '-e', `import { runIncident } from '@omnis/prism-v5'; const r = runIncident(${JSON.stringify(incidentFixture())}); console.log(r.status);`],
+      { cwd: libApp, env: { HOME: ptyHome, PATH: process.env.PATH, NODE_EXTRA_CA_CERTS: stub.certPath } },
+    );
+    assert.equal(libOk.status, 0, libOk.stderr);
+    assert.equal(libOk.stdout.trim(), 'PROVED_OPTIMAL_ACTION');
   } finally {
-    server.close();
+    await stub.close();
     await rm(work, { recursive: true, force: true });
   }
 });
 
-test('S2 entitlement check queries /api/entitlement, fails closed on inactive/401/missing token, binds grace to token, and clamps forged cache', async () => {
-  let mode = 'active';
-  const server = createServer((req, res) => {
+test('S2 entitlement check enforces HTTPS, tests each plan clause independently, binds grace to token+URL, ignores runtime env, and clamps forged cache', async () => {
+  let responsePayload = { ok: true, entitled: true, planStatus: 'active', availableCredits: 500, offlineGraceHours: 24 };
+  const server = createHttpServer((req, res) => {
     if (req.url !== '/api/entitlement') {
       res.writeHead(404).end();
       return;
@@ -268,48 +546,103 @@ test('S2 entitlement check queries /api/entitlement, fails closed on inactive/40
       res.end(JSON.stringify({ ok: false, error: 'Unauthorized' }));
       return;
     }
-    if (mode === 'inactive') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, entitled: false, planStatus: 'cancelled', availableCredits: 0, offlineGraceHours: 0 }));
-      return;
-    }
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, entitled: true, planStatus: 'active', availableCredits: 500, offlineGraceHours: 24 }));
+    res.end(JSON.stringify(responsePayload));
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const { port } = server.address();
   const billingUrl = `http://127.0.0.1:${port}`;
   const work = await mkdtemp(join(tmpdir(), 'prism-entitlement-'));
-  const cachePath = join(work, 'entitlement-cache.json');
+  const cachePath = join(work, '.omnis', 'entitlement-cache.json');
+  const prevGraceEnv = process.env.OMNIS_MAX_OFFLINE_GRACE_HOURS;
+  const prevUrlEnv = process.env.OMNIS_BILLING_URL;
 
   try {
+    // R24: empty URL refused with ENTITLEMENT_URL_REQUIRED
+    const emptyUrl = await verifyEntitlement({ edition: 'public', billingUrl: '', billingToken: 'valid-session-tok', cachePath });
+    assert.equal(emptyUrl.ok, false);
+    assert.equal(emptyUrl.code, 'ENTITLEMENT_URL_REQUIRED');
+
+    // R3.1 HTTPS-only: http:// refused unless explicit unit-test opt-in allowInsecureForTests: true
+    const insecureVerify = await verifyEntitlement({ edition: 'public', billingUrl, billingToken: 'valid-session-tok', cachePath });
+    assert.equal(insecureVerify.ok, false);
+    assert.equal(insecureVerify.code, 'ENTITLEMENT_URL_INSECURE');
+
+    await assert.rejects(
+      () => loginAndSaveSession({ email: 'a@example.test', password: 'secret', billingUrl, sessionPath: join(work, 's.json') }),
+      /ENTITLEMENT_URL_INSECURE/,
+    );
+
+    // Runtime OMNIS_BILLING_URL env var is IGNORED when billingUrl is omitted (uses baked https://omnis-billing.fly.dev)
+    process.env.OMNIS_BILLING_URL = billingUrl;
+    let seenUrl = '';
+    const bakedUrlCheck = await verifyEntitlement({
+      edition: 'public',
+      billingToken: 'valid-session-tok',
+      cachePath,
+      fetchImpl: async (url) => {
+        seenUrl = String(url);
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { ok: true, entitled: true, planStatus: 'active', availableCredits: 10, offlineGraceHours: 0 };
+          },
+        };
+      },
+    });
+    assert.equal(bakedUrlCheck.ok, true);
+    assert.equal(seenUrl, 'https://omnis-billing.fly.dev/api/entitlement');
+
     // Missing token -> refused
-    const noTok = await verifyEntitlement({ edition: 'public', billingUrl, billingToken: '', cachePath });
+    const noTok = await verifyEntitlement({ edition: 'public', billingUrl, allowInsecureForTests: true, billingToken: '', cachePath });
     assert.equal(noTok.ok, false);
     assert.equal(noTok.code, 'ENTITLEMENT_TOKEN_REQUIRED');
 
     // Invalid token -> 401 refused
-    const badTok = await verifyEntitlement({ edition: 'public', billingUrl, billingToken: 'wrong', cachePath });
+    const badTok = await verifyEntitlement({ edition: 'public', billingUrl, allowInsecureForTests: true, billingToken: 'wrong', cachePath });
     assert.equal(badTok.ok, false);
     assert.equal(badTok.code, 'ENTITLEMENT_REFUSED');
 
-    // Active plan -> allowed; default build cap (0h) clamps server offlineGraceHours to 0
-    const okDefaultCap = await verifyEntitlement({ edition: 'public', billingUrl, billingToken: 'valid-session-tok', cachePath, nowMs: 1_000_000 });
+    // R08: runtime OMNIS_MAX_OFFLINE_GRACE_HOURS MUST be ignored; default baked cap (0h) clamps server offlineGraceHours to 0
+    process.env.OMNIS_MAX_OFFLINE_GRACE_HOURS = '24';
+    const okDefaultCap = await verifyEntitlement({
+      edition: 'public',
+      billingUrl,
+      allowInsecureForTests: true,
+      billingToken: 'valid-session-tok',
+      cachePath,
+      nowMs: 1_000_000,
+    });
     assert.equal(okDefaultCap.ok, true);
     assert.equal(okDefaultCap.planStatus, 'active');
     assert.equal(okDefaultCap.offlineGraceHours, 0);
 
-    // Inactive plan -> refused fail-closed and cache cleared
-    mode = 'inactive';
-    const inactiveRes = await verifyEntitlement({ edition: 'public', billingUrl, billingToken: 'valid-session-tok', cachePath, nowMs: 1_001_000 });
-    assert.equal(inactiveRes.ok, false);
-    assert.equal(inactiveRes.code, 'ENTITLEMENT_INACTIVE');
+    // R20 & R21: each plan check clause (ok, entitled, planStatus === 'active') MUST fail closed independently
+    for (const [label, payload] of [
+      ['planStatus not active (R20)', { ok: true, entitled: true, planStatus: 'cancelled', availableCredits: 0, offlineGraceHours: 0 }],
+      ['entitled false (R21)', { ok: true, entitled: false, planStatus: 'active', availableCredits: 0, offlineGraceHours: 0 }],
+      ['ok false', { ok: false, entitled: true, planStatus: 'active', availableCredits: 0, offlineGraceHours: 0 }],
+    ]) {
+      responsePayload = payload;
+      const inactiveRes = await verifyEntitlement({
+        edition: 'public',
+        billingUrl,
+        allowInsecureForTests: true,
+        billingToken: 'valid-session-tok',
+        cachePath,
+        nowMs: 1_001_000,
+      });
+      assert.equal(inactiveRes.ok, false, `Expected refusal for ${label}`);
+      assert.equal(inactiveRes.code, 'ENTITLEMENT_INACTIVE', `Expected ENTITLEMENT_INACTIVE for ${label}`);
+    }
 
-    // Re-seed cache with build cap 24h, then shut server down
-    mode = 'active';
+    // Re-seed cache with explicit build cap 24h, then shut server down
+    responsePayload = { ok: true, entitled: true, planStatus: 'active', availableCredits: 500, offlineGraceHours: 24 };
     const seeded = await verifyEntitlement({
       edition: 'public',
       billingUrl,
+      allowInsecureForTests: true,
       billingToken: 'valid-session-tok',
       cachePath,
       maxOfflineGraceHours: 24,
@@ -317,12 +650,15 @@ test('S2 entitlement check queries /api/entitlement, fails closed on inactive/40
     });
     assert.equal(seeded.ok, true);
     assert.equal(seeded.offlineGraceHours, 24);
+    assert.equal((await stat(dirname(cachePath))).mode & 0o777, 0o700);
+    assert.equal((await stat(cachePath)).mode & 0o777, 0o600);
     await new Promise((r) => server.close(r));
 
-    // Within 24h for the SAME token -> allowed
+    // Within 24h for the SAME token and SAME billingUrl -> allowed
     const withinGrace = await verifyEntitlement({
       edition: 'public',
       billingUrl,
+      allowInsecureForTests: true,
       billingToken: 'valid-session-tok',
       cachePath,
       maxOfflineGraceHours: 24,
@@ -331,10 +667,24 @@ test('S2 entitlement check queries /api/entitlement, fails closed on inactive/40
     assert.equal(withinGrace.ok, true);
     assert.equal(withinGrace.mode, 'offline-grace');
 
+    // R03: SAME token under a DIFFERENT billingUrl MUST NOT reuse the offline-grace cache
+    const wrongUrlGrace = await verifyEntitlement({
+      edition: 'public',
+      billingUrl: 'https://127.0.0.1:1',
+      billingToken: 'valid-session-tok',
+      cachePath,
+      maxOfflineGraceHours: 24,
+      nowMs: 2_000_000 + 3_600_000,
+      fetchImpl: async () => { throw new Error('network down'); },
+    });
+    assert.equal(wrongUrlGrace.ok, false);
+    assert.equal(wrongUrlGrace.code, 'ENTITLEMENT_UNREACHABLE');
+
     // E04: another token MUST NOT reuse valid-session-tok's offline-grace cache
     const wrongTokenGrace = await verifyEntitlement({
       edition: 'public',
       billingUrl,
+      allowInsecureForTests: true,
       billingToken: 'different-session-tok',
       cachePath,
       maxOfflineGraceHours: 24,
@@ -347,6 +697,7 @@ test('S2 entitlement check queries /api/entitlement, fails closed on inactive/40
     const expiredGrace = await verifyEntitlement({
       edition: 'public',
       billingUrl,
+      allowInsecureForTests: true,
       billingToken: 'valid-session-tok',
       cachePath,
       maxOfflineGraceHours: 24,
@@ -369,6 +720,7 @@ test('S2 entitlement check queries /api/entitlement, fails closed on inactive/40
     const forgedDefaultCap = await verifyEntitlement({
       edition: 'public',
       billingUrl,
+      allowInsecureForTests: true,
       billingToken: 'valid-session-tok',
       cachePath,
       nowMs: 2_000_000 + 1000,
@@ -379,6 +731,7 @@ test('S2 entitlement check queries /api/entitlement, fails closed on inactive/40
     const forgedOverCap = await verifyEntitlement({
       edition: 'public',
       billingUrl,
+      allowInsecureForTests: true,
       billingToken: 'valid-session-tok',
       cachePath,
       maxOfflineGraceHours: 24,
@@ -387,6 +740,10 @@ test('S2 entitlement check queries /api/entitlement, fails closed on inactive/40
     assert.equal(forgedOverCap.ok, false);
     assert.equal(forgedOverCap.code, 'ENTITLEMENT_UNREACHABLE');
   } finally {
+    if (prevGraceEnv === undefined) delete process.env.OMNIS_MAX_OFFLINE_GRACE_HOURS;
+    else process.env.OMNIS_MAX_OFFLINE_GRACE_HOURS = prevGraceEnv;
+    if (prevUrlEnv === undefined) delete process.env.OMNIS_BILLING_URL;
+    else process.env.OMNIS_BILLING_URL = prevUrlEnv;
     try { server.close(); } catch {}
     await rm(work, { recursive: true, force: true });
   }

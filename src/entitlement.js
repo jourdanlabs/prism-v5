@@ -43,7 +43,8 @@ export async function loadStoredSessionToken(sessionPath = defaultSessionPath())
 export async function loginAndSaveSession({
   email,
   password,
-  billingUrl = (process.env.OMNIS_BILLING_URL ?? '').trim() || BAKED_BILLING_URL,
+  billingUrl = BAKED_BILLING_URL,
+  allowInsecureForTests = false,
   sessionPath = defaultSessionPath(),
   fetchImpl = globalThis.fetch,
   timeoutMs = 10_000,
@@ -51,6 +52,9 @@ export async function loginAndSaveSession({
   const baseUrl = normalizeUrl(billingUrl);
   if (!baseUrl) {
     throw new Error('ENTITLEMENT_URL_REQUIRED: Billing URL is missing.');
+  }
+  if (!allowInsecureForTests && !baseUrl.startsWith('https://')) {
+    throw new Error('ENTITLEMENT_URL_INSECURE: Billing URL must use https://.');
   }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -66,7 +70,9 @@ export async function loginAndSaveSession({
     if (!resp.ok || !body?.sessionToken) {
       throw new Error(body?.error ?? `Login failed (HTTP ${resp.status}).`);
     }
-    await mkdir(dirname(sessionPath), { recursive: true });
+    const sessionDir = dirname(sessionPath);
+    await mkdir(sessionDir, { recursive: true, mode: 0o700 });
+    await chmod(sessionDir, 0o700).catch(() => {});
     await writeFile(
       sessionPath,
       JSON.stringify({
@@ -88,23 +94,24 @@ export async function loginAndSaveSession({
 /**
  * Verifies active OMNIS paid entitlement against `omnis-billing` (`GET /api/entitlement`).
  *
- * Always-on rules (R3 S2):
+ * Always-on rules (R3/R3.1 S2):
  * - In `personal` edition, entitlement check is exempt.
- * - In `public` and `sales` editions, the plan check is ALWAYS ON. No env var disables it.
- * - Uses baked-in `BILLING_URL` (`https://omnis-billing.fly.dev` by default), with optional
- *   `billingUrl` override for staging/testing — never skips when unset.
+ * - In `public` and `sales` editions, the plan check is ALWAYS ON. No env var disables or redirects it.
+ * - Uses ONLY build-time stamped `BILLING_URL` (`https://omnis-billing.fly.dev` by default) and enforces
+ *   `https://` (never reads runtime `OMNIS_BILLING_URL`, never allows plain `http://` outside unit tests).
  * - Missing bearer token -> REFUSED (`ENTITLEMENT_TOKEN_REQUIRED`)
- * - Non-200 / `entitled !== true` / `planStatus !== 'active'` -> REFUSED & cache cleared
- * - Network failure -> allowed ONLY within server-granted `offlineGraceHours` for the same token+URL;
+ * - Non-200 / `ok !== true` / `entitled !== true` / `planStatus !== 'active'` -> REFUSED & cache cleared
+ * - Network failure -> allowed ONLY within build-capped `offlineGraceHours` for the same token+URL;
  *   otherwise REFUSED (`ENTITLEMENT_UNREACHABLE`).
  */
 export async function verifyEntitlement({
   edition = BAKED_EDITION,
-  billingUrl = (process.env.OMNIS_BILLING_URL ?? '').trim() || BAKED_BILLING_URL,
+  billingUrl = BAKED_BILLING_URL,
+  allowInsecureForTests = false,
   billingToken = process.env.OMNIS_BILLING_TOKEN ?? '',
   sessionPath = defaultSessionPath(),
   fetchImpl = globalThis.fetch,
-  cachePath = process.env.OMNIS_ENTITLEMENT_CACHE_PATH || defaultCachePath(),
+  cachePath = defaultCachePath(),
   maxOfflineGraceHours = BAKED_MAX_OFFLINE_GRACE_HOURS,
   timeoutMs = 5000,
   nowMs = Date.now(),
@@ -120,6 +127,13 @@ export async function verifyEntitlement({
       ok: false,
       code: 'ENTITLEMENT_URL_REQUIRED',
       message: 'Billing URL is required to verify active subscription entitlement.',
+    };
+  }
+  if (!allowInsecureForTests && !baseUrl.startsWith('https://')) {
+    return {
+      ok: false,
+      code: 'ENTITLEMENT_URL_INSECURE',
+      message: 'Billing URL must use https:// to verify active subscription entitlement.',
     };
   }
 
@@ -179,7 +193,9 @@ export async function verifyEntitlement({
     const offlineGraceHours = Math.min(serverGraceHours, capHours);
 
     if (cachePath && offlineGraceHours > 0) {
-      await mkdir(dirname(cachePath), { recursive: true });
+      const cacheDir = dirname(cachePath);
+      await mkdir(cacheDir, { recursive: true, mode: 0o700 });
+      await chmod(cacheDir, 0o700).catch(() => {});
       await writeFile(
         cachePath,
         JSON.stringify({
@@ -188,8 +204,9 @@ export async function verifyEntitlement({
           verifiedAtMs: nowMs,
           offlineGraceHours,
         }),
-        'utf8',
+        { encoding: 'utf8', mode: 0o600 },
       );
+      await chmod(cachePath, 0o600).catch(() => {});
     } else if (cachePath) {
       await rm(cachePath, { force: true }).catch(() => {});
     }
