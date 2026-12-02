@@ -142,18 +142,20 @@ async function main([command, ...args]) {
     const input = await jsonFrom(path);
     const result = command === 'incident' ? runIncident(input) : runClinicalTriage(input);
     const key = options.get('--sign-key');
-    const payload = key ? { result, receipt: createReceipt({ operation: command, input, result }, key) } : result;
+    const payload = key
+      ? { receiptStatus: 'SIGNED', result, receipt: createReceipt({ operation: command, input, result }, key) }
+      : { ...result, receiptStatus: 'UNSIGNED' };
     console.log(canonicalJson(payload));
     if (result.status === 'REFUSED') process.exitCode = 1;
   } else if (command === 'verify' && args.length === 2) {
     const [json, pinnedPublicKey] = await Promise.all([jsonFrom(args[0]), readFile(args[1], 'utf8')]);
-    const result = verifyReceipt(json.receipt ?? json, pinnedPublicKey);
+    const result = verifyReceipt(json, pinnedPublicKey);
     console.log(canonicalJson(result));
     if (!result.verified) process.exitCode = 1;
   } else if (command === 'mcp') {
     if (!(await enforceEntitlementOrThrow())) return;
     const options = await readOptions(args, ['--sign-key', '--pinned-key']);
-    await serveMcp({ signingKey: options.get('--sign-key'), pinnedPublicKey: options.get('--pinned-key') });
+    await serveMcp({ signingKey: options.get('--sign-key'), pinnedPublicKey: options.get('--pinned-key'), preVerified: true });
   } else if (command === 'bench' && args.length === 0) {
     const { runBenchmark } = await import('../test/killshot-bench.mjs');
     if (!runBenchmark()) process.exitCode = 1;

@@ -60,8 +60,38 @@ export function createReceipt({ operation, input, result }, privateKey) {
   return { body, sha256: sha256(bytes), signature: sign(null, bytes, key).toString('base64url') };
 }
 
-export function verifyReceipt(receipt, pinnedPublicKey) {
-  const failed = (code) => ({ status: 'REFUSED', verified: false, code });
+function isPlainRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    && [null, Object.prototype].includes(Object.getPrototypeOf(value));
+}
+
+function isBareReceiptShape(value) {
+  return isPlainRecord(value) && Object.keys(value).length === 3
+    && ['body', 'sha256', 'signature'].every((field) => Object.hasOwn(value, field));
+}
+
+function diffDecisionFields(outerObj, signedObj) {
+  if (!isPlainRecord(outerObj) || !isPlainRecord(signedObj)) return ['result'];
+  const keys = [...new Set([...Object.keys(outerObj), ...Object.keys(signedObj)])].sort();
+  const mismatched = [];
+  for (const key of keys) {
+    if (!Object.hasOwn(outerObj, key) || !Object.hasOwn(signedObj, key)) {
+      mismatched.push(key);
+      continue;
+    }
+    try {
+      if (canonicalJson(outerObj[key]) !== canonicalJson(signedObj[key])) {
+        mismatched.push(key);
+      }
+    } catch {
+      mismatched.push(key);
+    }
+  }
+  return mismatched;
+}
+
+export function verifyReceipt(input, pinnedPublicKey, { outerResult } = {}) {
+  const failed = (code, extra = {}) => ({ status: 'REFUSED', verified: false, code, ...extra });
   if (!pinnedPublicKey) return failed('PINNED_PUBLIC_KEY_REQUIRED');
   let key;
   try {
@@ -71,7 +101,37 @@ export function verifyReceipt(receipt, pinnedPublicKey) {
     return failed('INVALID_PINNED_PUBLIC_KEY');
   }
   try {
-    if (!receipt || Object.keys(receipt).length !== 3 || !['body', 'sha256', 'signature'].every((field) => Object.hasOwn(receipt, field))) {
+    if (!isPlainRecord(input)) {
+      return failed('INVALID_RECEIPT');
+    }
+    let receipt;
+    let effectiveOuterResult = outerResult;
+    let extraOuterKeys = [];
+    let hasOuterEnvelope = false;
+    let badReceiptStatus = false;
+
+    if (isBareReceiptShape(input)) {
+      receipt = input;
+    } else if (!Object.hasOwn(input, 'receipt') || input.receipt == null || input.receiptStatus === 'UNSIGNED') {
+      return {
+        status: 'UNSIGNED',
+        verified: false,
+        code: 'RECEIPT_UNSIGNED',
+        message: 'Input is UNSIGNED: no cryptographic receipt is attached.',
+      };
+    } else {
+      hasOuterEnvelope = true;
+      receipt = input.receipt;
+      if (Object.hasOwn(input, 'receiptStatus') && input.receiptStatus !== 'SIGNED') {
+        badReceiptStatus = true;
+      }
+      if (effectiveOuterResult === undefined && Object.hasOwn(input, 'result')) {
+        effectiveOuterResult = input.result;
+      }
+      extraOuterKeys = Object.keys(input).filter((k) => !['receipt', 'result', 'receiptStatus'].includes(k)).sort();
+    }
+
+    if (!isPlainRecord(receipt) || Object.keys(receipt).length !== 3 || !['body', 'sha256', 'signature'].every((field) => Object.hasOwn(receipt, field))) {
       return failed('INVALID_RECEIPT');
     }
     const { body, sha256: digest, signature } = receipt;
@@ -87,7 +147,57 @@ export function verifyReceipt(receipt, pinnedPublicKey) {
     if (decoded.toString('base64url') !== signature || !verify(null, bytes, key, decoded)) {
       return failed('RECEIPT_SIGNATURE_INVALID');
     }
-    return { status: 'VERIFIED', verified: true, keyId: body.keyId, sha256: digest };
+
+    const mismatchedFields = [];
+    if (badReceiptStatus) mismatchedFields.push('receiptStatus');
+    for (const extraKey of extraOuterKeys) {
+      if (!isPlainRecord(body.result) || !Object.hasOwn(body.result, extraKey)
+          || canonicalJson(input[extraKey]) !== canonicalJson(body.result[extraKey])) {
+        mismatchedFields.push(extraKey);
+      }
+    }
+    if (effectiveOuterResult !== undefined) {
+      let outerCanonical = null;
+      const signedCanonical = canonicalJson(body.result);
+      try {
+        outerCanonical = canonicalJson(effectiveOuterResult);
+      } catch {
+        outerCanonical = null;
+      }
+      if (outerCanonical !== signedCanonical) {
+        for (const field of diffDecisionFields(effectiveOuterResult, body.result)) {
+          if (!mismatchedFields.includes(field)) mismatchedFields.push(field);
+        }
+        if (mismatchedFields.length === 0) mismatchedFields.push('result');
+      }
+    }
+    if (mismatchedFields.length > 0) {
+      return failed('RECEIPT_OUTER_RESULT_MISMATCH', {
+        mismatchedFields,
+        message: `Outer result does not match signed receipt payload (tampered fields: ${mismatchedFields.join(', ')}).`,
+        signedResult: body.result,
+      });
+    }
+
+    if (effectiveOuterResult !== undefined || hasOuterEnvelope) {
+      return {
+        status: 'VERIFIED',
+        verified: true,
+        keyId: body.keyId,
+        sha256: digest,
+        verificationScope: 'envelope_and_signed_body',
+        signedResult: body.result,
+      };
+    }
+    return {
+      status: 'VERIFIED',
+      verified: true,
+      keyId: body.keyId,
+      sha256: digest,
+      verificationScope: 'signed_receipt_body_only',
+      warning: 'Only the signed receipt body was verified; no outer result copy was supplied for comparison.',
+      signedResult: body.result,
+    };
   } catch {
     return failed('INVALID_RECEIPT');
   }

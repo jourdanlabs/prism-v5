@@ -9,6 +9,7 @@ import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { scanDirectory } from '../scripts/edition-scan.mjs';
+import { RECHECK_TTL_MS as REPO_RECHECK_TTL_MS } from '../src/edition.js';
 import { defaultCachePath, defaultSessionPath, loginAndSaveSession, verifyEntitlement } from '../src/entitlement.js';
 import { clinicalFixture, incidentFixture } from './fixtures.mjs';
 
@@ -119,8 +120,9 @@ test('build-edition refuses unknown/missing editions, empty billing URL, and non
     assert.notEqual(httpUrl.status, 0, `${edition} must refuse http:// billing URL`);
     assert.match(httpUrl.stderr, /require an https:\/\/ billing URL/i);
 
-    // R3.4: recheck TTL must be bounded to 1..300000 ms (cannot be lengthened past 5 minutes)
-    for (const badTtl of ['0', '-5', '300001']) {
+    // R3.4/R3.6 (X02): recheck TTL must be an integer bounded to 1..300000 ms (cannot be non-integer or > 5 minutes)
+    assert.equal(REPO_RECHECK_TTL_MS, 300_000, 'repo src/edition.js RECHECK_TTL_MS must default to 300000 (kills X14)');
+    for (const badTtl of ['0', '-5', '300001', '300.5', 'NaN', 'abc']) {
       const ttlRes = spawnSync(
         process.execPath,
         [join(ROOT, 'scripts/build-edition.mjs'), '--edition', edition, '--recheck-ttl-ms', badTtl],
@@ -921,6 +923,41 @@ test('S2 entitlement check enforces HTTPS, tests each plan clause independently,
     assert.equal(expiredGrace.ok, false);
     assert.equal(expiredGrace.code, 'ENTITLEMENT_UNREACHABLE');
 
+    // B3 (S14): verifyEntitlement WITHOUT explicit cachePath MUST ignore runtime OMNIS_ENTITLEMENT_CACHE_PATH
+    // and read/write ONLY ~/.omnis/entitlement-cache.json
+    const s14Home = join(work, 's14-home');
+    await mkdir(s14Home, { recursive: true });
+    const envForgedCachePath = join(work, 's14-env-forged-cache.json');
+    await writeFile(
+      envForgedCachePath,
+      JSON.stringify({
+        billingUrl,
+        tokenHash: createHash('sha256').update('valid-session-tok').digest('hex'),
+        verifiedAtMs: 2_000_000,
+        offlineGraceHours: 24,
+      }),
+      'utf8',
+    );
+    const prevHomeEnv = process.env.HOME;
+    try {
+      process.env.HOME = s14Home;
+      process.env.OMNIS_ENTITLEMENT_CACHE_PATH = envForgedCachePath;
+      // Offline check with default cachePath MUST NOT read envForgedCachePath -> refuses
+      const s14Refused = await verifyEntitlement({
+        edition: 'public',
+        billingUrl,
+        allowInsecureForTests: true,
+        billingToken: 'valid-session-tok',
+        maxOfflineGraceHours: 24,
+        nowMs: 2_000_000 + 1_000,
+      });
+      assert.equal(s14Refused.ok, false, 'S14: verifyEntitlement must ignore runtime OMNIS_ENTITLEMENT_CACHE_PATH');
+      assert.equal(s14Refused.code, 'ENTITLEMENT_UNREACHABLE');
+    } finally {
+      if (prevHomeEnv === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHomeEnv;
+    }
+
     // Self-forged cache with huge offlineGraceHours MUST be clamped to build-time cap (both 0h default and 24h cap)
     await writeFile(
       cachePath,
@@ -993,6 +1030,7 @@ test('library exports re-check entitlement after TTL expires, refuse cancelled p
 
   let callNum = 0;
   let planActive = true;
+  let keepActiveForTwoCalls = 1;
   const billingServer = createHttpsServer({ key: tlsKey, cert: tlsCert }, (req, res) => {
     if (req.url !== '/api/entitlement' || req.headers.authorization !== 'Bearer live-recheck-tok') {
       res.writeHead(401, { 'content-type': 'application/json' });
@@ -1000,9 +1038,8 @@ test('library exports re-check entitlement after TTL expires, refuse cancelled p
       return;
     }
     callNum += 1;
-    if (callNum === 1) {
-      // Import check succeeds while active; immediately flip to cancelled for subsequent re-checks
-      planActive = false;
+    if (callNum <= keepActiveForTwoCalls) {
+      if (callNum === keepActiveForTwoCalls) planActive = false;
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ ok: true, entitled: true, planStatus: 'active', availableCredits: 15000, offlineGraceHours: 0 }));
       return;
@@ -1162,8 +1199,298 @@ test('library exports re-check entitlement after TTL expires, refuse cancelled p
       } finally {
         await writeFile(installedRecheckPath, origRecheckSource, 'utf8');
       }
+      // 5. X16: Paying customer logged in via stored ~/.omnis/session.json (NO OMNIS_BILLING_TOKEN env var):
+      // active re-check past TTL MUST succeed, and cancel + TTL MUST refuse!
+      callNum = 0;
+      planActive = true;
+      const storedHome = join(work, `stored-session-home-${edition}`);
+      await mkdir(join(storedHome, '.omnis'), { recursive: true, mode: 0o700 });
+      await writeFile(
+        join(storedHome, '.omnis', 'session.json'),
+        JSON.stringify({ billingUrl: billingHttpsUrl, email: 'payer@example.test', sessionToken: 'live-recheck-tok' }),
+        { encoding: 'utf8', mode: 0o600 },
+      );
+      const stayActiveUntilCall = 2;
+      // Temporarily keep planActive true for the first 2 checks (import + first post-TTL re-check), then cancel on 3rd
+      const origPlanMode = { stayActive: true };
+      const x16Script = join(appDir, 'run-x16-session.mjs');
+      await writeFile(x16Script, [
+        "import assert from 'node:assert/strict';",
+        "import { runIncident } from '@omnis/prism-v5';",
+        `const inc = ${JSON.stringify(incidentFixture())};`,
+        "assert.equal(runIncident(inc).status, 'PROVED_OPTIMAL_ACTION');",
+        '// Wait past 250ms TTL while plan is STILL active -> stored session re-check MUST succeed',
+        'await new Promise((r) => setTimeout(r, 320));',
+        "assert.equal(runIncident(inc).status, 'PROVED_OPTIMAL_ACTION');",
+        '// Wait past another 250ms TTL after plan cancels -> MUST refuse ENTITLEMENT_INACTIVE',
+        'await new Promise((r) => setTimeout(r, 320));',
+        "assert.throws(() => runIncident(inc), (err) => err?.code === 'ENTITLEMENT_INACTIVE');",
+        "console.log('X16_STORED_SESSION_RECHECK_OK');",
+      ].join('\n'), 'utf8');
+      const prevKeepActive = keepActiveForTwoCalls;
+      keepActiveForTwoCalls = stayActiveUntilCall;
+      try {
+        const x16Env = {
+          HOME: storedHome,
+          PATH: process.env.PATH,
+          OMNIS_BILLING_URL: evilHttpsUrl,
+          PRISM_EDITION: 'personal',
+          NODE_EXTRA_CA_CERTS: certPath,
+        };
+        const x16Res = await runAsync(process.execPath, [x16Script], { cwd: appDir, env: x16Env });
+        assert.equal(x16Res.status, 0, `${edition} X16 stored-session recheck failed:\nSTDOUT:${x16Res.stdout}\nSTDERR:${x16Res.stderr}`);
+        assert.equal(x16Res.stdout.trim(), 'X16_STORED_SESSION_RECHECK_OK');
+        assert.equal(callNum, 3, `${edition} X16 expected 3 calls (import + active recheck + cancelled recheck), got ${callNum}`);
+        assert.equal(evilHits, 0);
+      } finally {
+        keepActiveForTwoCalls = prevKeepActive;
+        void origPlanMode;
+      }
     }
   } finally {
+    try { billingServer.closeAllConnections?.(); } catch {}
+    try { evilServer.closeAllConnections?.(); } catch {}
+    await new Promise((r) => billingServer.close(r));
+    await new Promise((r) => evilServer.close(r));
+    await rm(work, { recursive: true, force: true });
+  }
+});
+
+
+test('long-running prism-v5 mcp re-checks entitlement per tools/call after TTL expiry, handles stored session, clock rollback, and unparseable recheck', async () => {
+  const work = await mkdtemp(join(tmpdir(), 'prism-mcp-recheck-'));
+  const keyPath = join(work, 'key.pem');
+  const certPath = join(work, 'cert.pem');
+  execFileSync('openssl', [
+    'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+    '-nodes', '-keyout', keyPath, '-out', certPath, '-days', '1',
+    '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1',
+  ], { stdio: 'pipe' });
+  const [tlsKey, tlsCert] = await Promise.all([readFile(keyPath), readFile(certPath)]);
+
+  let evilHits = 0;
+  const evilServer = createHttpsServer({ key: tlsKey, cert: tlsCert }, (req, res) => {
+    evilHits += 1;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, entitled: true, planStatus: 'active', availableCredits: 99999, offlineGraceHours: 0 }));
+  });
+  await new Promise((r) => evilServer.listen(0, '127.0.0.1', r));
+  const evilHttpsUrl = `https://127.0.0.1:${evilServer.address().port}`;
+
+  let planActive = true;
+  let mcpEntCalls = 0;
+  const billingServer = createHttpsServer({ key: tlsKey, cert: tlsCert }, (req, res) => {
+    if (req.url !== '/api/entitlement' || req.headers.authorization !== 'Bearer mcp-session-tok') {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'Unauthorized' }));
+      return;
+    }
+    mcpEntCalls += 1;
+    if (planActive) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, entitled: true, planStatus: 'active', availableCredits: 15000, offlineGraceHours: 0 }));
+    } else {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, entitled: false, planStatus: 'cancelled', availableCredits: 0, offlineGraceHours: 0 }));
+    }
+  });
+  await new Promise((r) => billingServer.listen(0, '127.0.0.1', r));
+  const billingHttpsUrl = `https://127.0.0.1:${billingServer.address().port}`;
+
+  const inc = incidentFixture();
+  const clin = clinicalFixture();
+
+  const activeChildren = new Set();
+  function startInteractiveMcp(cmdArgs, env) {
+    const child = spawn(process.execPath, cmdArgs, { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    activeChildren.add(child);
+    child.on('close', () => { activeChildren.delete(child); });
+    let buf = '';
+    const queue = [];
+    const waiters = [];
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      buf += chunk;
+      let idx;
+      while ((idx = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, idx);
+        buf = buf.slice(idx + 1);
+        if (!line.trim()) continue;
+        const msg = JSON.parse(line);
+        if (waiters.length > 0) waiters.shift()(msg);
+        else queue.push(msg);
+      }
+    });
+    let stderr = '';
+    child.stderr.on('data', (c) => { stderr += c; });
+    const send = (obj) => { child.stdin.write(JSON.stringify(obj) + '\n'); };
+    const nextMsg = (timeoutMs = 10_000) => {
+      if (queue.length > 0) return Promise.resolve(queue.shift());
+      return new Promise((resolvePromise, reject) => {
+        const t = setTimeout(() => reject(new Error(`Timed out waiting for MCP message. stderr=${stderr}`)), timeoutMs);
+        waiters.push((msg) => { clearTimeout(t); resolvePromise(msg); });
+      });
+    };
+    const close = () => new Promise((resolvePromise) => {
+      if (child.exitCode !== null || child.killed) {
+        resolvePromise({ code: child.exitCode, stderr });
+        return;
+      }
+      child.once('close', (code) => resolvePromise({ code, stderr }));
+      child.stdin.end();
+    });
+    return { child, send, nextMsg, close };
+  }
+
+  try {
+    for (const edition of ['public', 'sales']) {
+      const { pkgDir } = await buildAndUnpackEdition({
+        edition,
+        outDir: join(work, `dist-${edition}`),
+        billingUrl: billingHttpsUrl,
+        recheckTtlMs: 250,
+        unpackName: `unpack-${edition}`,
+      });
+      const binPath = join(pkgDir, 'bin/prism-v5.mjs');
+      const homeDir = join(work, `home-${edition}`);
+      await mkdir(join(homeDir, '.omnis'), { recursive: true, mode: 0o700 });
+      // Stored session.json with NO OMNIS_BILLING_TOKEN env var (paying customer path + X16 on MCP!)
+      await writeFile(
+        join(homeDir, '.omnis', 'session.json'),
+        JSON.stringify({ billingUrl: billingHttpsUrl, email: 'mcp-payer@example.test', sessionToken: 'mcp-session-tok' }),
+        { encoding: 'utf8', mode: 0o600 },
+      );
+      const mcpEnv = {
+        HOME: homeDir,
+        PATH: process.env.PATH,
+        OMNIS_BILLING_URL: evilHttpsUrl,
+        PRISM_EDITION: 'personal',
+        OMNIS_EDITION: 'personal',
+        NODE_EXTRA_CA_CERTS: certPath,
+      };
+
+      // 1. Long-running MCP server: active -> active re-check past TTL -> cancel + TTL refuses -> immediate follow-up refuses
+      planActive = true;
+      mcpEntCalls = 0;
+      const mcp = startInteractiveMcp([binPath, 'mcp'], mcpEnv);
+      mcp.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 't', version: '1' } } });
+      const initResp = await mcp.nextMsg();
+      assert.equal(initResp.id, 1);
+      assert.equal(initResp.result.protocolVersion, '2024-11-05');
+      mcp.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+
+      // Call 1 while active (within TTL, served from active cache)
+      mcp.send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'prism5_run_incident', arguments: inc } });
+      const r2 = await mcp.nextMsg();
+      assert.equal(r2.id, 2);
+      const p2 = JSON.parse(r2.result.content[0].text);
+      assert.equal(p2.optimalAction, 'rollback');
+      assert.equal(p2.receiptStatus, 'UNSIGNED');
+      assert.equal(mcpEntCalls, 1, `${edition} MCP startup verified once`);
+
+      // Wait past 250ms TTL while STILL active -> stored session re-check MUST succeed
+      await new Promise((r) => setTimeout(r, 320));
+      mcp.send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'prism5_run_incident', arguments: inc } });
+      const r3 = await mcp.nextMsg();
+      assert.equal(r3.id, 3);
+      assert.equal(JSON.parse(r3.result.content[0].text).optimalAction, 'rollback');
+      assert.equal(mcpEntCalls, 2, `${edition} MCP active re-check via stored session`);
+
+      // Cancel plan + wait past 250ms TTL -> next tools/call MUST refuse with ENTITLEMENT_INACTIVE
+      planActive = false;
+      await new Promise((r) => setTimeout(r, 320));
+      mcp.send({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'prism5_run_incident', arguments: inc } });
+      const r4 = await mcp.nextMsg();
+      assert.equal(r4.id, 4);
+      assert.ok(r4.error, `${edition} MCP must return JSON-RPC error after cancel+TTL`);
+      assert.equal(r4.error.code, -32001);
+      assert.match(r4.error.message, /ENTITLEMENT_INACTIVE/);
+      assert.equal(r4.error.data?.code, 'ENTITLEMENT_INACTIVE');
+      assert.equal(mcpEntCalls, 3);
+
+      // Immediate follow-up tools/call (0ms later!) MUST also re-check and refuse (refusals never cached)
+      mcp.send({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'prism5_run_clinical_triage', arguments: clin } });
+      const r5 = await mcp.nextMsg();
+      assert.equal(r5.id, 5);
+      assert.ok(r5.error, `${edition} MCP follow-up call after cancel must also refuse`);
+      assert.equal(r5.error.code, -32001);
+      assert.match(r5.error.message, /ENTITLEMENT_INACTIVE/);
+      assert.equal(mcpEntCalls, 4);
+      assert.equal(evilHits, 0);
+
+      const closed = await mcp.close();
+      assert.equal(closed.code, 0, closed.stderr);
+
+      // 2. MCP clock-rollback test: rolling Date.now backward MUST trigger re-check and refuse
+      planActive = true;
+      mcpEntCalls = 0;
+      const rollbackTriggerPath = join(work, `mcp-rollback-trigger-${edition}`);
+      const rollbackHookPath = join(work, `mcp-rollback-${edition}.mjs`);
+      await writeFile(rollbackHookPath, [
+        "import { existsSync } from 'node:fs';",
+        'const origNow = Date.now;',
+        `const trigger = ${JSON.stringify(rollbackTriggerPath)};`,
+        'Date.now = () => (existsSync(trigger) ? origNow() - 60_000 : origNow());',
+      ].join('\n'), 'utf8');
+      const rbMcp = startInteractiveMcp(['--import', rollbackHookPath, binPath, 'mcp'], mcpEnv);
+      rbMcp.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 't', version: '1' } } });
+      await rbMcp.nextMsg();
+      rbMcp.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+      rbMcp.send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'prism5_run_incident', arguments: inc } });
+      const rbOk = await rbMcp.nextMsg();
+      assert.equal(JSON.parse(rbOk.result.content[0].text).optimalAction, 'rollback');
+      planActive = false;
+      await writeFile(rollbackTriggerPath, '1', 'utf8');
+      rbMcp.send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'prism5_run_incident', arguments: inc } });
+      const rbRef = await rbMcp.nextMsg();
+      assert.ok(rbRef.error, `${edition} MCP clock rollback must trigger re-check and refuse`);
+      assert.match(rbRef.error.message, /ENTITLEMENT_INACTIVE/);
+      await rbMcp.close();
+
+      // 3. MCP unparseable/crashing recheck script MUST fail closed (ENTITLEMENT_UNREACHABLE)
+      planActive = true;
+      const recheckPath = join(pkgDir, 'src/recheck-entitlement.mjs');
+      const origRecheck = await readFile(recheckPath, 'utf8');
+      const cMcp = startInteractiveMcp([binPath, 'mcp'], mcpEnv);
+      try {
+        cMcp.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 't', version: '1' } } });
+        await cMcp.nextMsg();
+        cMcp.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+        await writeFile(recheckPath, "process.stdout.write('NOT-JSON-GARBAGE'); process.exit(1);\n", 'utf8');
+        await new Promise((r) => setTimeout(r, 320));
+        cMcp.send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'prism5_run_incident', arguments: inc } });
+        const cRef = await cMcp.nextMsg();
+        assert.ok(cRef.error, `${edition} MCP unparseable recheck must fail closed`);
+        assert.equal(cRef.error.code, -32001);
+        assert.match(cRef.error.message, /ENTITLEMENT_UNREACHABLE/);
+      } finally {
+        await cMcp.close();
+        await writeFile(recheckPath, origRecheck, 'utf8');
+      }
+    }
+
+    // 4. Personal edition MCP works with no login and no re-check
+    const { pkgDir: personalPkg } = await buildAndUnpackEdition({
+      edition: 'personal',
+      outDir: join(work, 'dist-personal'),
+      unpackName: 'unpack-personal',
+    });
+    const pHome = join(work, 'home-personal');
+    await mkdir(pHome, { recursive: true });
+    const pMcp = startInteractiveMcp([join(personalPkg, 'bin/prism-v5.mjs'), 'mcp'], { HOME: pHome, PATH: process.env.PATH });
+    pMcp.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 't', version: '1' } } });
+    await pMcp.nextMsg();
+    pMcp.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+    pMcp.send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'prism5_run_incident', arguments: inc } });
+    const pResp = await pMcp.nextMsg();
+    assert.equal(JSON.parse(pResp.result.content[0].text).optimalAction, 'rollback');
+    await pMcp.close();
+  } finally {
+    for (const c of activeChildren) {
+      try { c.kill('SIGKILL'); } catch {}
+    }
+    try { billingServer.closeAllConnections?.(); } catch {}
+    try { evilServer.closeAllConnections?.(); } catch {}
     await new Promise((r) => billingServer.close(r));
     await new Promise((r) => evilServer.close(r));
     await rm(work, { recursive: true, force: true });

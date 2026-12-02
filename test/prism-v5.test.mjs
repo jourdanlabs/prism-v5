@@ -52,6 +52,7 @@ async function withMockEntitlement(fn) {
     "export const PRODUCT_VERSION = '5.0.0';",
     `export const BILLING_URL = ${JSON.stringify(billingUrl)};`,
     'export const MAX_OFFLINE_GRACE_HOURS = 0;',
+    'export const RECHECK_TTL_MS = 300_000;',
     '',
   ].join('\n'), 'utf8');
   try {
@@ -506,7 +507,57 @@ test('canonical receipts bind result and input, enforce a public-key pin and rej
   assert.equal(canonicalJson({ 2: 'b', 11: 'a', z: ONE }), '{"11":"a","2":"b","z":"1/1"}');
   assert.throws(() => canonicalJson([, 2]), TypeError);
   assert.throws(() => canonicalJson(0.1), TypeError);
-  assert.equal(verifyReceipt(receipt, first.publicKey).verified, true);
+  const signedEnvelope = { receiptStatus: 'SIGNED', result: JSON.parse(canonicalJson(result)), receipt };
+  const verifiedEnv = verifyReceipt(signedEnvelope, first.publicKey);
+  assert.equal(verifiedEnv.verified, true);
+  assert.equal(verifiedEnv.verificationScope, 'envelope_and_signed_body');
+  assert.equal(verifiedEnv.signedResult.status, result.status);
+
+  // Bare receipt verifies signed body only and reports explicit scope + warning
+  const bareVerified = verifyReceipt(receipt, first.publicKey);
+  assert.equal(bareVerified.verified, true);
+  assert.equal(bareVerified.verificationScope, 'signed_receipt_body_only');
+  assert.match(bareVerified.warning, /only the signed receipt body/i);
+
+  // Unsigned payload is explicitly labeled UNSIGNED and refused as not verified
+  const unsignedRes = verifyReceipt({ ...signedEnvelope.result, receiptStatus: 'UNSIGNED' }, first.publicKey);
+  assert.equal(unsignedRes.status, 'UNSIGNED');
+  assert.equal(unsignedRes.verified, false);
+  assert.equal(unsignedRes.code, 'RECEIPT_UNSIGNED');
+
+  // Tampering EACH outer decision field individually MUST be refused with RECEIPT_OUTER_RESULT_MISMATCH
+  const incResult = JSON.parse(canonicalJson(runIncident(incidentFixture())));
+  const incReceipt = createReceipt({ operation: 'incident', input: incidentFixture(), result: incResult }, first.privateKey);
+  const incEnvelope = { receiptStatus: 'SIGNED', result: incResult, receipt: incReceipt };
+  assert.equal(verifyReceipt(incEnvelope, first.publicKey).verified, true);
+
+  const clinResult = JSON.parse(canonicalJson(runClinicalTriage(clinicalFixture())));
+  const clinReceipt = createReceipt({ operation: 'clinical', input: clinicalFixture(), result: clinResult }, first.privateKey);
+  const clinEnvelope = { receiptStatus: 'SIGNED', result: clinResult, receipt: clinReceipt };
+  assert.equal(verifyReceipt(clinEnvelope, first.publicKey).verified, true);
+
+  const outerTampers = [
+    ['optimalAction', incEnvelope, (e) => { e.result.optimalAction = 'failover'; }, 'optimalAction'],
+    ['verdict/status', incEnvelope, (e) => { e.result.status = 'DECISION_INDETERMINATE'; }, 'status'],
+    ['posterior', incEnvelope, (e) => { e.result.posterior.deploy = ['1/100', '1/100']; }, 'posterior'],
+    ['dominanceMargins', incEnvelope, (e) => { e.result.dominanceMargins.hold = '99/1'; }, 'dominanceMargins'],
+    ['flipThreshold (clinical thresholds)', clinEnvelope, (e) => { e.result.thresholds.treat.bounds = ['1/2', '1/2']; }, 'thresholds'],
+    ['VoI amounts', clinEnvelope, (e) => { e.result.voi.probes[0].netVoI = ['99/1', '99/1']; }, 'voi'],
+    ['receiptStatus', incEnvelope, (e) => { e.receiptStatus = 'FORGED'; }, 'receiptStatus'],
+    ['injected top-level outer field', incEnvelope, (e) => { e.optimalAction = 'failover'; }, 'optimalAction'],
+    ['missing outer field', incEnvelope, (e) => { delete e.result.optimalAction; }, 'optimalAction'],
+    ['non-object outer result', incEnvelope, (e) => { e.result = null; }, 'result'],
+  ];
+  for (const [label, baseEnv, mutate, expectedField] of outerTampers) {
+    const tamperedEnv = structuredClone(baseEnv);
+    mutate(tamperedEnv);
+    const v = verifyReceipt(tamperedEnv, first.publicKey);
+    assert.equal(v.status, 'REFUSED', `Outer tamper [${label}] must be REFUSED`);
+    assert.equal(v.verified, false, `Outer tamper [${label}] must have verified=false`);
+    assert.equal(v.code, 'RECEIPT_OUTER_RESULT_MISMATCH', `Outer tamper [${label}] code`);
+    assert.ok(v.mismatchedFields.includes(expectedField), `Outer tamper [${label}] must flag ${expectedField} (got ${v.mismatchedFields})`);
+  }
+
   assert.equal(verifyReceipt(receipt).code, 'PINNED_PUBLIC_KEY_REQUIRED');
   assert.equal(verifyReceipt(receipt, second.publicKey).code, 'RECEIPT_SIGNER_MISMATCH');
   const tampered = canonicalJson(receipt).replace('synthetic-checkout', 'synthetic-Checkout');
@@ -515,7 +566,7 @@ test('canonical receipts bind result and input, enforce a public-key pin and rej
   assert.equal(verifyReceipt({ ...receipt, signature: changedSignature }, first.publicKey).code, 'RECEIPT_SIGNATURE_INVALID');
 });
 
-test('CLI issues a signed receipt from stdin and verifies it with an offline key file', async () => {
+test('CLI issues a signed receipt from stdin, labels unsigned output UNSIGNED, and refuses outer-copy tampering', async () => {
   const root = fileURLToPath(new URL('.', import.meta.url));
   const path = await mkdtemp(join(root, '.prism-v5-test-'));
   try {
@@ -526,12 +577,47 @@ test('CLI issues a signed receipt from stdin and verifies it with an offline key
       const pin = join(path, 'pin.pem');
       await writeFile(secret, privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
       await writeFile(pin, publicKey.export({ type: 'spki', format: 'pem' }));
+
+      // Unsigned CLI run is explicitly labeled UNSIGNED and refused by verify
+      const unsignedRun = await run(['incident', '-'], JSON.stringify(incidentFixture()), env, binPath);
+      assert.equal(unsignedRun.status, 0, unsignedRun.stderr);
+      const unsignedParsed = JSON.parse(unsignedRun.stdout);
+      assert.equal(unsignedParsed.receiptStatus, 'UNSIGNED');
+      const verifyUnsigned = await run(['verify', '-', pin], unsignedRun.stdout, env, binPath);
+      assert.equal(verifyUnsigned.status, 1);
+      const vuJson = JSON.parse(verifyUnsigned.stdout);
+      assert.equal(vuJson.status, 'UNSIGNED');
+      assert.equal(vuJson.verified, false);
+      assert.equal(vuJson.code, 'RECEIPT_UNSIGNED');
+
       const signed = await run(['clinical', '-', '--sign-key', secret], JSON.stringify(clinicalFixture()), env, binPath);
       assert.equal(signed.status, 0, signed.stderr);
-      assert.equal(JSON.parse(signed.stdout).result.optimalAction, 'TEST');
+      const signedObj = JSON.parse(signed.stdout);
+      assert.equal(signedObj.receiptStatus, 'SIGNED');
+      assert.equal(signedObj.result.optimalAction, 'TEST');
       const verified = await run(['verify', '-', pin], signed.stdout, env, binPath);
       assert.equal(verified.status, 0, verified.stderr);
-      assert.equal(JSON.parse(verified.stdout).verified, true);
+      const verifiedJson = JSON.parse(verified.stdout);
+      assert.equal(verifiedJson.verified, true);
+      assert.equal(verifiedJson.verificationScope, 'envelope_and_signed_body');
+
+      // Tampering outer result ONLY (leaving signed receipt intact) MUST fail CLI verify with exit 1
+      for (const mutateOuter of [
+        (o) => { o.result.optimalAction = 'WATCH'; },
+        (o) => { o.result.status = 'DECISION_INDETERMINATE'; },
+        (o) => { o.result.posterior.disease = ['1/100', '1/100']; },
+        (o) => { o.result.thresholds.treat.bounds = ['1/2', '1/2']; },
+        (o) => { o.result.voi.probes[0].netVoI = ['0/1', '0/1']; },
+      ]) {
+        const outerTampered = structuredClone(signedObj);
+        mutateOuter(outerTampered);
+        const vRes = await run(['verify', '-', pin], JSON.stringify(outerTampered), env, binPath);
+        assert.equal(vRes.status, 1, `CLI verify must exit 1 on outer tamper: ${vRes.stdout}`);
+        const vJson = JSON.parse(vRes.stdout);
+        assert.equal(vJson.verified, false);
+        assert.equal(vJson.code, 'RECEIPT_OUTER_RESULT_MISMATCH');
+      }
+
       const tampered = await run(['verify', '-', pin], signed.stdout.replaceAll('synthetic-lab', 'Synthetic-lab'), env, binPath);
       assert.equal(tampered.status, 1);
       assert.equal(JSON.parse(tampered.stdout).code, 'RECEIPT_DIGEST_MISMATCH');
@@ -558,7 +644,11 @@ test('real NDJSON stdio MCP exposes all five tools and returns exact framed outp
         call(3, 'solve_credal', { states: ['alpha', 'beta'], priors: { alpha: '3/7', beta: '4/7' } }),
         call(4, 'decide_and_plan_voi', twoStateDecision('1/2')), call(5, 'run_incident', incidentFixture()),
         call(6, 'run_clinical_triage', clinicalFixture()), call(7, 'verify_receipt', { receipt, pinnedPublicKey: pin }),
-        call(8, 'verify_receipt', { receipt }), request(9, 'missing'),
+        call(8, 'verify_receipt', { receipt }),
+        call(10, 'verify_receipt', { receipt, result: { margin: '999/1' }, pinnedPublicKey: pin }),
+        call(11, 'verify_receipt', { envelope: { receiptStatus: 'SIGNED', result: { margin: '7/13' }, receipt }, pinnedPublicKey: pin }),
+        call(12, 'verify_receipt', { receipt: { status: 'PROVED_OPTIMAL_ACTION', receiptStatus: 'UNSIGNED' }, pinnedPublicKey: pin }),
+        request(9, 'missing'),
       ];
       const proc = await run(
         ['mcp'],
@@ -569,21 +659,34 @@ test('real NDJSON stdio MCP exposes all five tools and returns exact framed outp
       assert.equal(proc.status, 0, proc.stderr);
       assert.equal(proc.stderr, '');
       const responses = proc.stdout.trimEnd().split('\n').map((line) => JSON.parse(line));
-      assert.deepEqual(responses.map(({ id }) => id), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, null]);
+      assert.deepEqual(responses.map(({ id }) => id), [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 9, null]);
       const [before, initialize, tools, ...calls] = responses;
       assert.equal(before.error.code, -32002);
       assert.equal(initialize.result.protocolVersion, '2024-11-05');
       assert.deepEqual(initialize.result.serverInfo, { name: 'prism-v5-mcp', version: '5.0.0' });
       assert.equal(tools.result.tools.length, 5);
-      const payloads = calls.slice(0, 6).map(({ result }) => JSON.parse(result.content[0].text));
+      const payloads = calls.slice(0, 9).map(({ result }) => JSON.parse(result.content[0].text));
       assert.deepEqual(payloads[0].posterior.alpha, ['3/7', '3/7']);
+      assert.equal(payloads[0].receiptStatus, 'UNSIGNED');
       assert.equal(payloads[1].status, 'DECISION_INDETERMINATE');
+      assert.equal(payloads[1].receiptStatus, 'UNSIGNED');
       assert.equal(payloads[2].optimalAction, 'rollback');
+      assert.equal(payloads[2].receiptStatus, 'UNSIGNED');
       assert.equal(payloads[3].optimalAction, 'TEST');
+      assert.equal(payloads[3].receiptStatus, 'UNSIGNED');
       assert.equal(payloads[4].verified, true);
+      assert.equal(payloads[4].verificationScope, 'signed_receipt_body_only');
+      assert.match(payloads[4].warning, /only the signed receipt body/i);
       assert.equal(payloads[5].code, 'PINNED_PUBLIC_KEY_REQUIRED');
-      assert.equal(calls[6].error.code, -32601);
-      assert.equal(calls[7].error.code, -32700);
+      assert.equal(payloads[6].verified, false);
+      assert.equal(payloads[6].code, 'RECEIPT_OUTER_RESULT_MISMATCH');
+      assert.equal(payloads[7].verified, true);
+      assert.equal(payloads[7].verificationScope, 'envelope_and_signed_body');
+      assert.equal(payloads[8].status, 'UNSIGNED');
+      assert.equal(payloads[8].verified, false);
+      assert.equal(payloads[8].code, 'RECEIPT_UNSIGNED');
+      assert.equal(calls[9].error.code, -32601);
+      assert.equal(calls[10].error.code, -32700);
     });
   } finally {
     await rm(tmpHome, { recursive: true, force: true });
