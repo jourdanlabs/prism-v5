@@ -764,3 +764,59 @@ test('real NDJSON stdio MCP exposes all five tools and returns exact framed outp
     await rm(tmpHome, { recursive: true, force: true });
   }
 });
+
+
+test('MCP startup --pinned-key cannot be overridden by caller pinnedPublicKey argument (kills Y26)', async () => {
+  const root = fileURLToPath(new URL('.', import.meta.url));
+  const tmpHome = await mkdtemp(join(root, '.prism-v5-y26-'));
+  try {
+    await withMockEntitlement(async ({ binPath, billingToken, extraCaCerts }) => {
+      const keyA = generateKeyPairSync('ed25519');
+      const keyB = generateKeyPairSync('ed25519');
+      const pubAPem = keyA.publicKey.export({ type: 'spki', format: 'pem' });
+      const pubBPem = keyB.publicKey.export({ type: 'spki', format: 'pem' });
+      const pinAPath = join(tmpHome, 'pin-a.pem');
+      const pinBPath = join(tmpHome, 'pin-b.pem');
+      await writeFile(pinAPath, pubAPem, 'utf8');
+      await writeFile(pinBPath, pubBPem, 'utf8');
+
+      const receiptB = createReceipt({ operation: 'y26-test', input: {}, result: { margin: '7/13' } }, keyB.privateKey);
+      const mcpInput = (verifyArgs) => [
+        { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'y26', version: '1' } } },
+        { jsonrpc: '2.0', method: 'notifications/initialized' },
+        { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'prism5_verify_receipt', arguments: verifyArgs } },
+      ].map((line) => JSON.stringify(line)).join('\n') + '\n';
+      const env = { HOME: tmpHome, OMNIS_BILLING_TOKEN: billingToken, NODE_EXTRA_CA_CERTS: extraCaCerts };
+
+      // 1. Server pinned to key A MUST refuse receipt signed by key B even when caller supplies pinnedPublicKey: B
+      const procA = await run(
+        ['mcp', '--pinned-key', pinAPath],
+        mcpInput({ receipt: receiptB, pinnedPublicKey: pubBPem }),
+        env,
+        binPath,
+      );
+      assert.equal(procA.status, 0, procA.stderr);
+      const respsA = procA.stdout.trimEnd().split('\n').map((line) => JSON.parse(line));
+      const payloadA = JSON.parse(respsA[1].result.content[0].text);
+      assert.equal(payloadA.status, 'REFUSED', 'startup --pinned-key A must refuse key-B receipt despite caller pinnedPublicKey=B (kills Y26)');
+      assert.equal(payloadA.verified, false);
+      assert.equal(payloadA.code, 'RECEIPT_SIGNER_MISMATCH');
+
+      // 2. Sensitivity check: server pinned to key B verifies the SAME receipt signed by key B
+      const procB = await run(
+        ['mcp', '--pinned-key', pinBPath],
+        mcpInput({ receipt: receiptB }),
+        env,
+        binPath,
+      );
+      assert.equal(procB.status, 0, procB.stderr);
+      const respsB = procB.stdout.trimEnd().split('\n').map((line) => JSON.parse(line));
+      const payloadB = JSON.parse(respsB[1].result.content[0].text);
+      assert.equal(payloadB.status, 'VERIFIED', 'sensitivity check: startup --pinned-key B must verify receipt signed by key B');
+      assert.equal(payloadB.verified, true);
+      assert.equal(payloadB.verificationScope, 'signed_receipt_body_only');
+    });
+  } finally {
+    await rm(tmpHome, { recursive: true, force: true });
+  }
+});
