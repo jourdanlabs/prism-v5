@@ -1421,16 +1421,25 @@ test('long-running prism-v5 mcp re-checks entitlement per tools/call after TTL e
       const closed = await mcp.close();
       assert.equal(closed.code, 0, closed.stderr);
 
-      // 2. MCP clock-rollback test: rolling Date.now backward MUST trigger re-check and refuse
+      // 2. MCP clock-rollback + recovery test (kills Y31, Y33, and Z33 deterministically):
+      // Roll Date.now backward -> re-check refuses & zeros lastVerifiedAtMs; then restore clock to T0+10ms (within TTL!)
+      // -> follow-up call MUST still refuse (proving lastVerifiedAtMs was zeroed on failure, not left at T0!).
       planActive = true;
       mcpEntCalls = 0;
       const rollbackTriggerPath = join(work, `mcp-rollback-trigger-${edition}`);
+      const restoreTriggerPath = join(work, `mcp-restore-trigger-${edition}`);
       const rollbackHookPath = join(work, `mcp-rollback-${edition}.mjs`);
       await writeFile(rollbackHookPath, [
         "import { existsSync } from 'node:fs';",
         'const origNow = Date.now;',
-        `const trigger = ${JSON.stringify(rollbackTriggerPath)};`,
-        'Date.now = () => (existsSync(trigger) ? origNow() - 60_000 : origNow());',
+        'const t0 = origNow();',
+        `const triggerBack = ${JSON.stringify(rollbackTriggerPath)};`,
+        `const triggerRestore = ${JSON.stringify(restoreTriggerPath)};`,
+        'Date.now = () => {',
+        '  if (existsSync(triggerRestore)) return t0 + 10;',
+        '  if (existsSync(triggerBack)) return t0 - 60_000;',
+        '  return t0;',
+        '};',
       ].join('\n'), 'utf8');
       const rbMcp = startInteractiveMcp(['--import', rollbackHookPath, binPath, 'mcp'], mcpEnv);
       rbMcp.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 't', version: '1' } } });
@@ -1445,9 +1454,15 @@ test('long-running prism-v5 mcp re-checks entitlement per tools/call after TTL e
       const rbRef = await rbMcp.nextMsg();
       assert.ok(rbRef.error, `${edition} MCP clock rollback must trigger re-check and refuse`);
       assert.match(rbRef.error.message, /ENTITLEMENT_INACTIVE/);
+      // Restore clock to t0+10 (still < t0+250ms TTL): if lastVerifiedAtMs was NOT zeroed, this would wrongly succeed!
+      await writeFile(restoreTriggerPath, '1', 'utf8');
+      rbMcp.send({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'prism5_run_incident', arguments: inc } });
+      const rbRefAfterRestore = await rbMcp.nextMsg();
+      assert.ok(rbRefAfterRestore.error, `${edition} MCP must zero lastVerifiedAtMs on refusal so clock recovery cannot reopen cache (kills Y33/Z33)`);
+      assert.match(rbRefAfterRestore.error.message, /ENTITLEMENT_INACTIVE/);
       await rbMcp.close();
 
-      // 3. MCP unparseable/crashing recheck script MUST fail closed (ENTITLEMENT_UNREACHABLE)
+      // 3. MCP unparseable/crashing recheck AND truthy non-boolean ok:'yes' MUST fail closed (kills Y34, Y35)
       planActive = true;
       const recheckPath = join(pkgDir, 'src/recheck-entitlement.mjs');
       const origRecheck = await readFile(recheckPath, 'utf8');
@@ -1463,10 +1478,38 @@ test('long-running prism-v5 mcp re-checks entitlement per tools/call after TTL e
         assert.ok(cRef.error, `${edition} MCP unparseable recheck must fail closed`);
         assert.equal(cRef.error.code, -32001);
         assert.match(cRef.error.message, /ENTITLEMENT_UNREACHABLE/);
+
+        // Y35: truthy non-boolean ok ('yes') MUST NOT pass (strict ok === true required)
+        await writeFile(recheckPath, "process.stdout.write(JSON.stringify({ ok: 'yes' }));\n", 'utf8');
+        cMcp.send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'prism5_run_incident', arguments: inc } });
+        const truthyRef = await cMcp.nextMsg();
+        assert.ok(truthyRef.error, `${edition} MCP must require strict parsed.ok === true, rejecting truthy string (kills Y35)`);
+        assert.equal(truthyRef.error.code, -32001);
       } finally {
         await cMcp.close();
         await writeFile(recheckPath, origRecheck, 'utf8');
       }
+
+      // 4a. Y40: Calling serveMcp directly WITHOUT preVerified:true MUST NOT assume verified on first tools/call
+      const directHome = join(work, `direct-mcp-home-${edition}`);
+      await mkdir(directHome, { recursive: true });
+      const directMcp = startInteractiveMcp(
+        [
+          '--input-type=module',
+          '-e',
+          `import { serveMcp } from ${JSON.stringify(join(pkgDir, 'src/mcp/server.js'))}; await serveMcp();`,
+        ],
+        { HOME: directHome, PATH: process.env.PATH, NODE_EXTRA_CA_CERTS: certPath },
+      );
+      directMcp.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 't', version: '1' } } });
+      await directMcp.nextMsg();
+      directMcp.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+      directMcp.send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'prism5_run_incident', arguments: inc } });
+      const directResp = await directMcp.nextMsg();
+      assert.ok(directResp.error, `${edition} direct serveMcp() without preVerified must refuse unauthenticated tools/call (kills Y40)`);
+      assert.equal(directResp.error.code, -32001);
+      assert.match(directResp.error.message, /ENTITLEMENT_TOKEN_REQUIRED/);
+      await directMcp.close();
     }
 
     // 4. Personal edition MCP works with no login and no re-check

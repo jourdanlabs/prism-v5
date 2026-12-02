@@ -531,6 +531,38 @@ test('canonical receipts bind result and input, enforce a public-key pin and rej
   const incEnvelope = { receiptStatus: 'SIGNED', result: incResult, receipt: incReceipt };
   assert.equal(verifyReceipt(incEnvelope, first.publicKey).verified, true);
 
+  // Y01: receiptStatus='UNSIGNED' even with a valid receipt attached -> UNSIGNED / RECEIPT_UNSIGNED
+  const y01Res = verifyReceipt({ receiptStatus: 'UNSIGNED', result: incResult, receipt: incReceipt }, first.publicKey);
+  assert.equal(y01Res.status, 'UNSIGNED');
+  assert.equal(y01Res.verified, false);
+  assert.equal(y01Res.code, 'RECEIPT_UNSIGNED');
+
+  // Y02: receipt: null -> UNSIGNED / RECEIPT_UNSIGNED
+  const y02Res = verifyReceipt({ result: incResult, receipt: null }, first.publicKey);
+  assert.equal(y02Res.status, 'UNSIGNED');
+  assert.equal(y02Res.verified, false);
+  assert.equal(y02Res.code, 'RECEIPT_UNSIGNED');
+
+  // Y16: envelope object carrying only { receipt } keeps envelope verificationScope
+  const y16Res = verifyReceipt({ receipt: incReceipt }, first.publicKey);
+  assert.equal(y16Res.verified, true);
+  assert.equal(y16Res.verificationScope, 'envelope_and_signed_body');
+
+  // Y18: bare receipt shape with an extra key is NOT treated as bare receipt -> UNSIGNED / RECEIPT_UNSIGNED
+  const y18Res = verifyReceipt({ ...incReceipt, extraField: 'tamper' }, first.publicKey);
+  assert.equal(y18Res.status, 'UNSIGNED');
+  assert.equal(y18Res.verified, false);
+  assert.equal(y18Res.code, 'RECEIPT_UNSIGNED');
+
+  // Y19: receipt object with extra smuggled key inside envelope MUST be refused as INVALID_RECEIPT
+  const y19Res = verifyReceipt(
+    { receiptStatus: 'SIGNED', result: incResult, receipt: { ...incReceipt, extraKey: 'smuggled' } },
+    first.publicKey,
+  );
+  assert.equal(y19Res.status, 'REFUSED');
+  assert.equal(y19Res.verified, false);
+  assert.equal(y19Res.code, 'INVALID_RECEIPT');
+
   const clinResult = JSON.parse(canonicalJson(runClinicalTriage(clinicalFixture())));
   const clinReceipt = createReceipt({ operation: 'clinical', input: clinicalFixture(), result: clinResult }, first.privateKey);
   const clinEnvelope = { receiptStatus: 'SIGNED', result: clinResult, receipt: clinReceipt };
@@ -544,7 +576,13 @@ test('canonical receipts bind result and input, enforce a public-key pin and rej
     ['flipThreshold (clinical thresholds)', clinEnvelope, (e) => { e.result.thresholds.treat.bounds = ['1/2', '1/2']; }, 'thresholds'],
     ['VoI amounts', clinEnvelope, (e) => { e.result.voi.probes[0].netVoI = ['99/1', '99/1']; }, 'voi'],
     ['receiptStatus', incEnvelope, (e) => { e.receiptStatus = 'FORGED'; }, 'receiptStatus'],
-    ['injected top-level outer field', incEnvelope, (e) => { e.optimalAction = 'failover'; }, 'optimalAction'],
+    ['injected top-level outer field (matching key)', incEnvelope, (e) => { e.optimalAction = 'failover'; }, 'optimalAction'],
+    ['injected top-level outer field absent from signed body (Y06)', incEnvelope, (e) => { e.bogusExtraField = 'injected'; }, 'bogusExtraField'],
+    ['float in outer result optimalAction (Y10)', incEnvelope, (e) => { e.result.optimalAction = 1.5; }, 'optimalAction'],
+    ['float in outer result dominanceMargins (Y10)', incEnvelope, (e) => { e.result.dominanceMargins = 0.25; }, 'dominanceMargins'],
+    ['NaN in outer result (Y10)', incEnvelope, (e) => { e.result.optimalAction = Number.NaN; }, 'optimalAction'],
+    ['Infinity in outer result (Y10)', incEnvelope, (e) => { e.result.optimalAction = Number.POSITIVE_INFINITY; }, 'optimalAction'],
+    ['float in extra top-level outer field (Y10)', incEnvelope, (e) => { e.extraFloat = 1.5; }, 'extraFloat'],
     ['missing outer field', incEnvelope, (e) => { delete e.result.optimalAction; }, 'optimalAction'],
     ['non-object outer result', incEnvelope, (e) => { e.result = null; }, 'result'],
   ];
@@ -648,6 +686,7 @@ test('real NDJSON stdio MCP exposes all five tools and returns exact framed outp
         call(10, 'verify_receipt', { receipt, result: { margin: '999/1' }, pinnedPublicKey: pin }),
         call(11, 'verify_receipt', { envelope: { receiptStatus: 'SIGNED', result: { margin: '7/13' }, receipt }, pinnedPublicKey: pin }),
         call(12, 'verify_receipt', { receipt: { status: 'PROVED_OPTIMAL_ACTION', receiptStatus: 'UNSIGNED' }, pinnedPublicKey: pin }),
+        call(13, 'verify_receipt', { receipt, result: { margin: 1.5 }, pinnedPublicKey: pin }),
         request(9, 'missing'),
       ];
       const proc = await run(
@@ -659,13 +698,13 @@ test('real NDJSON stdio MCP exposes all five tools and returns exact framed outp
       assert.equal(proc.status, 0, proc.stderr);
       assert.equal(proc.stderr, '');
       const responses = proc.stdout.trimEnd().split('\n').map((line) => JSON.parse(line));
-      assert.deepEqual(responses.map(({ id }) => id), [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 9, null]);
+      assert.deepEqual(responses.map(({ id }) => id), [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 9, null]);
       const [before, initialize, tools, ...calls] = responses;
       assert.equal(before.error.code, -32002);
       assert.equal(initialize.result.protocolVersion, '2024-11-05');
       assert.deepEqual(initialize.result.serverInfo, { name: 'prism-v5-mcp', version: '5.0.0' });
       assert.equal(tools.result.tools.length, 5);
-      const payloads = calls.slice(0, 9).map(({ result }) => JSON.parse(result.content[0].text));
+      const payloads = calls.slice(0, 10).map(({ result }) => JSON.parse(result.content[0].text));
       assert.deepEqual(payloads[0].posterior.alpha, ['3/7', '3/7']);
       assert.equal(payloads[0].receiptStatus, 'UNSIGNED');
       assert.equal(payloads[1].status, 'DECISION_INDETERMINATE');
@@ -685,8 +724,41 @@ test('real NDJSON stdio MCP exposes all five tools and returns exact framed outp
       assert.equal(payloads[8].status, 'UNSIGNED');
       assert.equal(payloads[8].verified, false);
       assert.equal(payloads[8].code, 'RECEIPT_UNSIGNED');
-      assert.equal(calls[9].error.code, -32601);
-      assert.equal(calls[10].error.code, -32700);
+      // Y10 via MCP: float in result argument MUST be refused with RECEIPT_OUTER_RESULT_MISMATCH
+      assert.equal(payloads[9].status, 'REFUSED');
+      assert.equal(payloads[9].verified, false);
+      assert.equal(payloads[9].code, 'RECEIPT_OUTER_RESULT_MISMATCH');
+      assert.equal(calls[10].error.code, -32601);
+      assert.equal(calls[11].error.code, -32700);
+
+      // Y45 & Y46: MCP with --sign-key labels signed tool results receiptStatus='SIGNED'
+      // AND returns prism5_verify_receipt output directly (not wrapped in SIGNED/receipt envelope)
+      const signKeyPath = join(tmpHome, 'mcp-sign.pem');
+      const pinKeyPath = join(tmpHome, 'mcp-pin.pem');
+      await writeFile(signKeyPath, privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
+      await writeFile(pinKeyPath, pin, 'utf8');
+      const signedMcpLines = [
+        request(1, 'initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1' } }),
+        { jsonrpc: '2.0', method: 'notifications/initialized' },
+        call(2, 'run_incident', incidentFixture()),
+        call(3, 'verify_receipt', { receipt }),
+      ];
+      const signedProc = await run(
+        ['mcp', '--sign-key', signKeyPath, '--pinned-key', pinKeyPath],
+        signedMcpLines.map((line) => JSON.stringify(line)).join('\n') + '\n',
+        { HOME: tmpHome, OMNIS_BILLING_TOKEN: billingToken, NODE_EXTRA_CA_CERTS: extraCaCerts },
+        binPath,
+      );
+      assert.equal(signedProc.status, 0, signedProc.stderr);
+      const signedResps = signedProc.stdout.trimEnd().split('\n').map((line) => JSON.parse(line));
+      const signedIncPayload = JSON.parse(signedResps[1].result.content[0].text);
+      assert.equal(signedIncPayload.receiptStatus, 'SIGNED', 'MCP --sign-key output must carry receiptStatus=SIGNED (kills Y45)');
+      assert.equal(signedIncPayload.result.optimalAction, 'rollback');
+      assert.ok(signedIncPayload.receipt?.signature);
+      const verifyUnderSignKey = JSON.parse(signedResps[2].result.content[0].text);
+      assert.equal(verifyUnderSignKey.verified, true, 'prism5_verify_receipt must return verification payload directly even under --sign-key (kills Y46)');
+      assert.equal(verifyUnderSignKey.verificationScope, 'signed_receipt_body_only');
+      assert.equal(Object.hasOwn(verifyUnderSignKey, 'receiptStatus'), false);
     });
   } finally {
     await rm(tmpHome, { recursive: true, force: true });
